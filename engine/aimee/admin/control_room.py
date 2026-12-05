@@ -6,10 +6,24 @@ from typing import Protocol
 
 
 class ControlActions(Protocol):
-    async def reload_personas(self) -> int: ...
-    async def inspect_room(self, room_id: str) -> str: ...
-    async def get_state(self, account_id: str) -> str: ...
-    async def wake_account(self, account_id: str) -> str: ...
+    async def reload_personas_report(self, *, reset_state: bool = False) -> str: ...
+    async def inspect_overview(self) -> str: ...
+    async def inspect_target(self, target: str, *, mentions: list[str] | None = None) -> str: ...
+    async def get_character_state_report(
+        self,
+        target: str,
+        *,
+        mentions: list[str] | None = None,
+    ) -> str: ...
+    async def update_character_state_cmd(
+        self,
+        target: str,
+        updates: dict[str, str],
+        *,
+        sender_id: str = "",
+        mentions: list[str] | None = None,
+    ) -> str: ...
+    async def wake_account(self, target: str, *, mentions: list[str] | None = None) -> str: ...
     async def set_paused(self, paused: bool) -> str: ...
 
 
@@ -19,42 +33,148 @@ class CommandResult:
     reply_text: str | None = None
 
 
-class ControlRoomHandler:
-    """Handles Element X admin control-room commands (/inspect, /state, /wake, /reload, /pause)."""
+_HELP_TEXT = (
+    "AIMee Control Room 指令列表：\n"
+    "• /inspect — 查看引擎状态与已加载角色概览\n"
+    "• /inspect @luna — 查看角色内心状态、关系值与统计\n"
+    "• /inspect !room_id:domain — 查看房间状态与场景上下文\n"
+    "• /state @luna — 查看角色当前状态与关系\n"
+    '• /state @luna mood=有点委屈 energy=60 location=便利店 — 修改状态（支持 +/- 相对增减与引号）\n'
+    '• /state @luna affinity=+5 trust=75 tag=损友 notes="请客吃了烧烤" — 微调与发言者的关系（可用 target=@user 指定对象）\n'
+    "• /reload [--reset-state] — 热重载角色卡与世界书（默认保留已演化状态）\n"
+    "• /pause [on|off] — 暂停或恢复引擎自动回复\n"
+    "• /resume — 恢复引擎自动回复\n"
+    "• /wake @luna — 手动唤醒角色至网关热池\n"
+    "• /help — 显示本帮助"
+)
 
-    async def handle(self, body: str, actions: ControlActions) -> CommandResult:
+_ALLOWED_STATE_KEYS = {
+    "mood",
+    "location",
+    "activity",
+    "energy",
+    "affinity",
+    "trust",
+    "tag",
+    "dynamic_tag",
+    "notes",
+    "private_notes",
+    "target",
+    "user",
+}
+
+
+def _tokenize_command(text: str) -> list[str]:
+    normalized = (
+        text.replace("“", '"')
+        .replace("”", '"')
+        .replace("‘", "'")
+        .replace("’", "'")
+        .strip()
+    )
+    try:
+        return shlex.split(normalized)
+    except ValueError:
+        return normalized.split()
+
+
+class ControlRoomHandler:
+    """Handles Element X admin control-room commands (/inspect, /state, /reload, /pause, /resume, /wake, /help)."""
+
+    async def handle(
+        self,
+        body: str,
+        actions: ControlActions,
+        *,
+        sender_id: str = "",
+        mentions: list[str] | None = None,
+    ) -> CommandResult:
         text = body.strip()
         if not text.startswith("/"):
             return CommandResult(handled=False)
 
-        parts = shlex.split(text)
+        parts = _tokenize_command(text)
+        if not parts:
+            return CommandResult(handled=False)
+
         cmd = parts[0].lower()
         args = parts[1:]
 
+        if cmd == "/help":
+            return CommandResult(handled=True, reply_text=_HELP_TEXT)
+
         if cmd == "/reload":
-            count = await actions.reload_personas()
-            return CommandResult(handled=True, reply_text=f"Reloaded {count} character(s).")
+            reset_state = "--reset-state" in args
+            unknown_flags = [a for a in args if a != "--reset-state"]
+            if unknown_flags:
+                return CommandResult(
+                    handled=True,
+                    reply_text="Usage: /reload [--reset-state]",
+                )
+            report = await actions.reload_personas_report(reset_state=reset_state)
+            return CommandResult(handled=True, reply_text=report)
 
         if cmd == "/inspect":
             if not args:
-                return CommandResult(handled=True, reply_text="Usage: /inspect <room_id>")
-            summary = await actions.inspect_room(args[0])
+                summary = await actions.inspect_overview()
+                return CommandResult(handled=True, reply_text=summary)
+            summary = await actions.inspect_target(args[0], mentions=mentions)
             return CommandResult(handled=True, reply_text=summary)
 
         if cmd == "/state":
             if not args:
-                return CommandResult(handled=True, reply_text="Usage: /state <account_id>")
-            summary = await actions.get_state(args[0])
-            return CommandResult(handled=True, reply_text=summary)
+                return CommandResult(
+                    handled=True,
+                    reply_text="Usage: /state <@character> [mood=... location=... activity=... energy=... affinity=... trust=...]",
+                )
+            target = args[0]
+            if len(args) == 1:
+                summary = await actions.get_character_state_report(target, mentions=mentions)
+                return CommandResult(handled=True, reply_text=summary)
+
+            updates: dict[str, str] = {}
+            bad_tokens: list[str] = []
+            for token in args[1:]:
+                if "=" not in token:
+                    bad_tokens.append(token)
+                    continue
+                key, value = token.split("=", 1)
+                key_low = key.strip().lower()
+                if key_low not in _ALLOWED_STATE_KEYS:
+                    bad_tokens.append(token)
+                    continue
+                updates[key_low] = value.strip()
+
+            if bad_tokens or not updates:
+                return CommandResult(
+                    handled=True,
+                    reply_text=(
+                        f"无效的参数：{', '.join(bad_tokens) or '空'}。\n"
+                        "支持字段：mood, location, activity, energy, affinity, trust, tag, notes, target"
+                    ),
+                )
+
+            msg = await actions.update_character_state_cmd(
+                target,
+                updates,
+                sender_id=sender_id,
+                mentions=mentions,
+            )
+            return CommandResult(handled=True, reply_text=msg)
 
         if cmd == "/wake":
             if not args:
-                return CommandResult(handled=True, reply_text="Usage: /wake <account_id>")
-            msg = await actions.wake_account(args[0])
+                return CommandResult(handled=True, reply_text="Usage: /wake <@character>")
+            msg = await actions.wake_account(args[0], mentions=mentions)
             return CommandResult(handled=True, reply_text=msg)
 
         if cmd == "/pause":
-            msg = await actions.set_paused(True)
+            if args and args[0].lower() in {"off", "false", "0", "resume"}:
+                msg = await actions.set_paused(False)
+            elif not args or args[0].lower() in {"on", "true", "1"}:
+                msg = await actions.set_paused(True)
+            else:
+                return CommandResult(handled=True, reply_text="Usage: /pause [on|off]")
             return CommandResult(handled=True, reply_text=msg)
 
         if cmd == "/resume":
@@ -63,5 +183,5 @@ class ControlRoomHandler:
 
         return CommandResult(
             handled=True,
-            reply_text="Unknown command. Supported: /inspect, /state, /wake, /reload, /pause, /resume",
+            reply_text="Unknown command. Supported: /inspect, /state, /reload, /pause, /resume, /wake, /help",
         )
