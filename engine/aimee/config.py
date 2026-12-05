@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env", str(REPO_ROOT / ".env")),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    ipc_token: str = Field(default="dev-secret-token-change-me", alias="AIMEE_IPC_TOKEN")
+    gateway_ws_url: str = Field(default="ws://127.0.0.1:8765/ws", alias="AIMEE_GATEWAY_WS_URL")
+
+    characters_dir: Path = Field(default=Path("../characters"), alias="AIMEE_CHARACTERS_DIR")
+    db_path: Path = Field(default=Path("../data/aimee.db"), alias="AIMEE_DB_PATH")
+    media_tmp_dir: Path = Field(default=Path("../data/media_tmp"), alias="AIMEE_MEDIA_TMP_DIR")
+
+    control_room_id: str = Field(default="", alias="AIMEE_CONTROL_ROOM_ID")
+    human_user_ids: str = Field(default="@you:yourdomain.com", alias="AIMEE_HUMAN_USER_IDS")
+
+    homeserver_url: str = Field(default="https://matrix.yourdomain.com", alias="AIMEE_HOMESERVER_URL")
+    tuwunel_reg_token: str = Field(default="", alias="AIMEE_TUWUNEL_REG_TOKEN")
+    credentials_path: Path = Field(
+        default=Path("../data/crypto_stores/accounts.json"),
+        alias="AIMEE_CREDENTIALS_PATH",
+    )
+
+    llm_base_url: str = Field(default="", alias="AIMEE_LLM_BASE_URL")
+    llm_api_key: str = Field(default="", alias="AIMEE_LLM_API_KEY")
+    arbiter_model: str = Field(default="", alias="AIMEE_ARBITER_MODEL")
+    chat_model: str = Field(default="", alias="AIMEE_CHAT_MODEL")
+    embedding_model: str = Field(default="", alias="AIMEE_EMBEDDING_MODEL")
+    tts_endpoint: str = Field(default="", alias="AIMEE_TTS_ENDPOINT")
+
+    log_level: str = Field(default="INFO", alias="AIMEE_LOG_LEVEL")
+
+    @model_validator(mode="after")
+    def _resolve_relative_paths(self) -> Settings:
+        for attr in ("characters_dir", "db_path", "media_tmp_dir", "credentials_path"):
+            p: Path = getattr(self, attr)
+            if not p.is_absolute():
+                setattr(self, attr, (REPO_ROOT / p).resolve())
+        return self
+
+    @property
+    def human_id_set(self) -> set[str]:
+        return {uid.strip() for uid in self.human_user_ids.split(",") if uid.strip()}
