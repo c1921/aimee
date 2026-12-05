@@ -8,9 +8,10 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 WORKDIR /app
 COPY pyproject.toml .python-version uv.lock* ./
-RUN uv sync --frozen --no-dev || uv sync --no-dev
+RUN uv sync --frozen --no-dev --no-install-project || uv sync --no-dev --no-install-project
 
 COPY aimee ./aimee
 COPY scripts ./scripts
+RUN uv sync --frozen --no-dev || uv sync --no-dev
 
 CMD ["uv", "run", "--no-dev", "aimee-engine"]
