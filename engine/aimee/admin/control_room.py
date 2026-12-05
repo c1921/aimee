@@ -34,18 +34,18 @@ class CommandResult:
 
 
 _HELP_TEXT = (
-    "AIMee Control Room 指令列表：\n"
-    "• /inspect — 查看引擎状态与已加载角色概览\n"
-    "• /inspect @luna — 查看角色内心状态、关系值与统计\n"
-    "• /inspect !room_id:domain — 查看房间状态与场景上下文\n"
-    "• /state @luna — 查看角色当前状态与关系\n"
-    '• /state @luna mood=有点委屈 energy=60 location=便利店 — 修改状态（支持 +/- 相对增减与引号）\n'
-    '• /state @luna affinity=+5 trust=75 tag=损友 notes="请客吃了烧烤" — 微调与发言者的关系（可用 target=@user 指定对象）\n'
-    "• /reload [--reset-state] — 热重载角色卡与世界书（默认保留已演化状态）\n"
-    "• /pause [on|off] — 暂停或恢复引擎自动回复\n"
-    "• /resume — 恢复引擎自动回复\n"
-    "• /wake @luna — 手动唤醒角色至网关热池\n"
-    "• /help — 显示本帮助"
+    "AIMee Control Room 指令列表（同时支持 `/`、`//` 与 `!` 前缀，推荐用 `!` 避免 Element 客户端拦截弹窗）：\n"
+    "• !inspect — 查看引擎状态与已加载角色概览\n"
+    "• !inspect @luna — 查看角色内心状态、关系值与统计\n"
+    "• !inspect !room_id:domain — 查看房间状态与场景上下文\n"
+    "• !state @luna — 查看角色当前状态与关系\n"
+    '• !state @luna mood=有点委屈 energy=60 location=便利店 — 修改状态（支持 +/- 相对增减与引号）\n'
+    '• !state @luna affinity=+5 trust=75 tag=损友 notes="请客吃了烧烤" — 微调与发言者的关系（可用 target=@user 指定对象）\n'
+    "• !reload [--reset-state] — 热重载角色卡与世界书（默认保留已演化状态）\n"
+    "• !pause [on|off] — 暂停或恢复引擎自动回复\n"
+    "• !resume — 恢复引擎自动回复\n"
+    "• !wake @luna — 手动唤醒角色至网关热池\n"
+    "• !help — 显示本帮助"
 )
 
 _ALLOWED_STATE_KEYS = {
@@ -90,14 +90,20 @@ class ControlRoomHandler:
         mentions: list[str] | None = None,
     ) -> CommandResult:
         text = body.strip()
-        if not text.startswith("/"):
+        if not text.startswith(("/", "!")):
             return CommandResult(handled=False)
 
         parts = _tokenize_command(text)
         if not parts:
             return CommandResult(handled=False)
 
-        cmd = parts[0].lower()
+        raw_cmd = parts[0].lower()
+        if raw_cmd.startswith("//"):
+            cmd = "/" + raw_cmd.lstrip("/")
+        elif raw_cmd.startswith("!"):
+            cmd = "/" + raw_cmd[1:]
+        else:
+            cmd = raw_cmd
         args = parts[1:]
 
         if cmd == "/help":

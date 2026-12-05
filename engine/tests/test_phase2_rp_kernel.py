@@ -507,14 +507,27 @@ async def test_control_room_commands_and_hot_reload_and_pause(tmp_path: Path) ->
         # Admin self-message ignored
         assert await _send_ctrl("/inspect @luna", sender_id="@aimee-admin:matrix.example.com") is None
 
-        # /inspect overview & /inspect @luna
+        # /inspect overview & /inspect @luna (also supports ! and // prefixes for Element)
         overview = await _send_ctrl("/inspect")
         assert overview is not None and "RUNNING" in overview and "Luna (Test)" in overview
+
+        panel_bang = await _send_ctrl("!inspect @luna")
+        assert panel_bang is not None and "【角色面板】Luna (Test)" in panel_bang
+
+        panel_double_slash = await _send_ctrl("//inspect @luna")
+        assert panel_double_slash is not None and "【角色面板】Luna (Test)" in panel_double_slash
 
         panel = await _send_ctrl("/inspect @luna")
         assert panel is not None
         assert "【角色面板】Luna (Test)" in panel
         assert "刚收工有点累但心情不错" in panel
+
+        # on_ipc_connected wakes @aimee-admin alongside pinned characters when control_room_id is set
+        fake_ipc.sent.clear()
+        await engine.on_ipc_connected()
+        woken_ids = [getattr(c, "account_id", "") for c in fake_ipc.sent if c.action == "pool.wake"]
+        assert "@aimee-admin:matrix.example.com" in woken_ids
+        assert "@test-luna:matrix.example.com" in woken_ids
 
         # /state @luna mood=... energy=... affinity=... trust=...
         state_resp = await _send_ctrl(

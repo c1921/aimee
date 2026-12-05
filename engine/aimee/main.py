@@ -96,18 +96,24 @@ class AimeeEngine:
         await self.db.close()
 
     async def on_ipc_connected(self) -> None:
-        """Ensure pinned characters are awake in the gateway hot pool after (re)connect."""
+        """Ensure admin (when control room is configured) and pinned characters are awake in the gateway hot pool."""
+        wake_targets: list[str] = []
+        if self.settings.control_room_id.strip():
+            wake_targets.append(self.admin_account_id)
         for acc_id, char in self.characters.items():
-            if char.pool_policy == "pinned":
-                try:
-                    ack = await self.ipc.send_command(PoolWakeCmd(account_id=acc_id), wait_ack=True)
-                    logger.info(
-                        "synced pinned account %s wake ok=%s",
-                        acc_id,
-                        ack.ok if ack else False,
-                    )
-                except (RuntimeError, TimeoutError, OSError) as exc:
-                    logger.warning("failed to wake pinned account %s on connect: %s", acc_id, exc)
+            if char.pool_policy == "pinned" and acc_id not in wake_targets:
+                wake_targets.append(acc_id)
+
+        for acc_id in wake_targets:
+            try:
+                ack = await self.ipc.send_command(PoolWakeCmd(account_id=acc_id), wait_ack=True)
+                logger.info(
+                    "synced account %s wake ok=%s",
+                    acc_id,
+                    ack.ok if ack else False,
+                )
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                logger.warning("failed to wake account %s on connect: %s", acc_id, exc)
 
     async def _reload_personas_internal(
         self,
