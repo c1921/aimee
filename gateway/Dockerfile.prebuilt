@@ -1,0 +1,15 @@
+# Runtime-only image wrapping the offline prebuilt `dist/linux-x86_64/aimee-gateway` binary.
+# Build from repo root:
+#   docker build -f gateway/Dockerfile.prebuilt -t aimee-gateway:latest .
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 wget \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY dist/linux-x86_64/aimee-gateway /usr/local/bin/aimee-gateway
+RUN chmod +x /usr/local/bin/aimee-gateway
+
+EXPOSE 8765
+ENTRYPOINT ["aimee-gateway"]
