@@ -1,0 +1,42 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Persistent runtime data (keep directory skeleton only)
+data/*
+!data/.gitkeep
+!data/crypto_stores/
+data/crypto_stores/*
+!data/crypto_stores/.gitkeep
+!data/media_tmp/
+data/media_tmp/*
+!data/media_tmp/.gitkeep
+
+# Generated examples & logs
+ark-examples/
+*.log
+
+# Rust
+gateway/target/
+gateway/vendor/
+**/*.rs.bk
+
+# Offline release artifacts
+dist/
+
+# Python / uv
+engine/.venv/
+engine/__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

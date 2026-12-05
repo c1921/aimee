@@ -1,0 +1,15 @@
+version: 1
+entries:
+  - world_scope: "global"
+    title: "老街路口关东煮"
+    trigger_keys: ["关东煮", "便利店", "夜宵", "老街"]
+    priority: 10
+    enabled: true
+    content: "城南老街口的24小时便利店，深夜萝卜和魔芋丝经常卖完，大家聚完餐常在门口台阶上站着聊天。"
+
+  - world_scope: "global"
+    title: "阿豪烧烤摊"
+    trigger_keys: ["烧烤", "阿豪", "撸串"]
+    priority: 10
+    enabled: true
+    content: "夜市里的老牌炭火烧烤摊，烤五花肉和茄子一绝，但老板偶尔手重多放盐，Luna 每次都会吐槽但还是会去。"

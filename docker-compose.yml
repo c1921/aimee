@@ -1,0 +1,46 @@
+services:
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: aimee-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AIMEE_GATEWAY_HOST: "0.0.0.0"
+      AIMEE_GATEWAY_PORT: "${AIMEE_GATEWAY_PORT:-8765}"
+      AIMEE_CRYPTO_STORES_DIR: "/data/crypto_stores"
+      AIMEE_MEDIA_TMP_DIR: "/data/media_tmp"
+      AIMEE_CREDENTIALS_PATH: "/data/crypto_stores/accounts.json"
+    ports:
+      - "127.0.0.1:${AIMEE_GATEWAY_PORT:-8765}:8765"
+    volumes:
+      - ./data/crypto_stores:/data/crypto_stores
+      - ./data/media_tmp:/data/media_tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8765/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  engine:
+    build:
+      context: ./engine
+      dockerfile: Dockerfile
+    container_name: aimee-engine
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      AIMEE_GATEWAY_WS_URL: "ws://gateway:8765/ws"
+      AIMEE_CHARACTERS_DIR: "/app/characters"
+      AIMEE_DB_PATH: "/data/aimee.db"
+      AIMEE_MEDIA_TMP_DIR: "/data/media_tmp"
+    volumes:
+      - ./characters:/app/characters
+      - ./data/media_tmp:/data/media_tmp
+      - ./data:/data

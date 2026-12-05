@@ -1,0 +1,42 @@
+account_id: "@test-luna"
+timezone: "Asia/Shanghai"
+pool_policy: "pinned"
+bubble_cooldown_minutes: 180
+proactive_probability: 0.15
+
+slots:
+  - name: "deep_sleep"
+    start: "02:30"
+    end: "10:00"
+    presence: "offline"
+    location: "卧室"
+    activity: "睡觉中"
+    energy: 20
+    proactive_allowed: false
+
+  - name: "morning_slow"
+    start: "10:00"
+    end: "13:30"
+    presence: "unavailable"
+    location: "出租屋"
+    activity: "刚醒赖床/喝咖啡"
+    energy: 55
+    proactive_allowed: false
+
+  - name: "afternoon_work"
+    start: "13:30"
+    end: "19:00"
+    presence: "online"
+    location: "画室书桌"
+    activity: "赶插画商稿"
+    energy: 75
+    proactive_allowed: true
+
+  - name: "evening_chill"
+    start: "19:00"
+    end: "02:30"
+    presence: "online"
+    location: "老街附近或家里"
+    activity: "散步/夜宵/打游戏"
+    energy: 85
+    proactive_allowed: true

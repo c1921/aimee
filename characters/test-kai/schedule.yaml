@@ -1,0 +1,42 @@
+account_id: "@test-kai"
+timezone: "Asia/Shanghai"
+pool_policy: "pinned"
+bubble_cooldown_minutes: 150
+proactive_probability: 0.2
+
+slots:
+  - name: "sleep"
+    start: "04:00"
+    end: "12:00"
+    presence: "offline"
+    location: "公寓卧室"
+    activity: "补觉中"
+    energy: 25
+    proactive_allowed: false
+
+  - name: "afternoon_prep"
+    start: "12:00"
+    end: "17:00"
+    presence: "unavailable"
+    location: "家里/采买路上"
+    activity: "吃午饭兼逛菜市场"
+    energy: 65
+    proactive_allowed: false
+
+  - name: "evening_shift"
+    start: "17:00"
+    end: "01:00"
+    presence: "online"
+    location: "城南小酒馆吧台"
+    activity: "调酒看店/抽空摸鱼看手机"
+    energy: 85
+    proactive_allowed: true
+
+  - name: "late_night_hangout"
+    start: "01:00"
+    end: "04:00"
+    presence: "online"
+    location: "老街烧烤摊或回家路上"
+    activity: "吃夜宵闲聊"
+    energy: 75
+    proactive_allowed: true

@@ -1,0 +1,12 @@
+# Production compose override for 4C4G VPS.
+# Uses prebuilt image or prebuilt binary -- NEVER runs `cargo build` on the VPS.
+# Usage on VPS:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+services:
+  gateway:
+    build: !reset null
+    image: aimee-gateway:latest
+    mem_limit: 512m
+
+  engine:
+    mem_limit: 1024m
