@@ -8,11 +8,10 @@
   - Character configs (`characters/*/card.json`, `schedule.yaml`) must use bare localparts (e.g. `"@test-luna"`), which `PersonaLoader` resolves dynamically at runtime using `AIMEE_HOMESERVER_URL` from `.env`.
 - **Mandatory pre-commit audit**: Before every `git commit`, inspect `git status` and `git diff --cached` to confirm no secrets, personal domains, or server identifiers are staged.
 
-## 2. Commit After Changes (修改后及时分批提交)
+## 2. Commit & Push After Changes (修改后及时分批提交并推送)
 
-- **Commit promptly once verified**: After completing a feature, bug fix, or refactor and confirming lint/tests pass (`cargo test`, `uv run ruff check .`, `uv run pytest -v`), commit the changes immediately rather than leaving a dirty working tree.
+- **Commit & push promptly once verified**: After completing a feature, bug fix, or refactor, passing the pre-commit privacy audit, and confirming lint/tests pass (`cargo test`, `uv run ruff check .`, `uv run pytest -v`), commit the changes immediately and push to the configured remote (`git push`) rather than leaving a dirty working tree or unpushed local commits.
 - **Keep commits scoped and batched**: Split unrelated changes into logical, reviewable commits (e.g., `gateway/`, `engine/`, `scripts/`, `docs/`) using Conventional Commits (`feat(...)`, `fix(...)`, `chore(...)`, `ci(...)`, `docs(...)`).
-- **Never push unless explicitly asked**: Keep commits local unless the user requests `git push`.
 
 ## 3. Architecture & Build Boundaries
 
