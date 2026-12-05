@@ -21,6 +21,9 @@ pub struct AccountSession {
     pub device_id: String,
     pub access_token: String,
     pub homeserver_url: String,
+    /// Optional password used ONLY for one-time UIAA cross-signing bootstrap (never for login).
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 /// Loads persisted account credentials from `accounts.json`.
@@ -147,6 +150,10 @@ impl MatrixClientHandle {
                 .await
                 .with_context(|| format!("failed to restore MatrixSession for {account_id}"))?;
 
+            // One-time cross-signing self-verification bootstrap so Element X does not show
+            // red "encrypted by an unverified device" warnings. Never re-logs in.
+            ensure_cross_signing_bootstrapped(&client, &account_id, sess.password.as_deref()).await;
+
             // Auto-accept room invitations (TOFU seamless DM/group join)
             let invite_account_id = account_id.clone();
             client.add_event_handler(
@@ -258,10 +265,11 @@ impl MatrixClientHandle {
             use crate::dedup::DecryptedMessagePart;
             use crate::ipc::SenderInfo;
 
-            // Initial sync_once absorbs pre-startup history so restarts never replay old messages.
+            // Initial sync_once with timeout=0 absorbs pre-startup history immediately (<100ms)
+            // instead of long-polling 30s, keeping cold-start/restart latency sub-second.
             let initial_response = self
                 .client
-                .sync_once(SyncSettings::default())
+                .sync_once(SyncSettings::default().timeout(std::time::Duration::from_secs(0)))
                 .await
                 .with_context(|| format!("initial sync_once failed for {}", self.account_id))?;
 
@@ -612,5 +620,57 @@ impl MatrixClientHandle {
     pub async fn set_presence(&self, status: &str) -> Result<()> {
         info!(account_id = %self.account_id, status = %status, "matrix presence");
         Ok(())
+    }
+}
+
+#[cfg(feature = "matrix")]
+async fn ensure_cross_signing_bootstrapped(
+    client: &matrix_sdk::Client,
+    account_id: &str,
+    password: Option<&str>,
+) {
+    use matrix_sdk::ruma::api::client::uiaa::{
+        AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+    };
+
+    let enc = client.encryption();
+    if let Some(status) = enc.cross_signing_status().await {
+        if status.is_complete() {
+            return;
+        }
+    }
+
+    match enc.bootstrap_cross_signing_if_needed(None).await {
+        Ok(()) => {
+            info!(account_id = %account_id, "cross-signing bootstrapped (no UIAA required)");
+        }
+        Err(err) => {
+            let Some(uiaa_info) = err.as_uiaa_response() else {
+                warn!(account_id = %account_id, error = %err, "cross-signing bootstrap skipped");
+                return;
+            };
+            let Some(pwd) = password.filter(|p| !p.is_empty()) else {
+                warn!(account_id = %account_id, "cross-signing requires UIAA password but none in accounts.json");
+                return;
+            };
+
+            let mut auth_pwd = Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new(account_id.to_string())),
+                pwd.to_string(),
+            );
+            auth_pwd.session = uiaa_info.session.clone();
+
+            match enc
+                .bootstrap_cross_signing_if_needed(Some(AuthData::Password(auth_pwd)))
+                .await
+            {
+                Ok(()) => {
+                    info!(account_id = %account_id, "cross-signing bootstrapped via UIAA password");
+                }
+                Err(uiaa_err) => {
+                    warn!(account_id = %account_id, error = %uiaa_err, "cross-signing UIAA bootstrap failed");
+                }
+            }
+        }
     }
 }
