@@ -1,0 +1,67 @@
+name: Gateway Release (Linux x86_64)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "gateway/**"
+      - "scripts/build-gateway.sh"
+      - ".github/workflows/gateway-release.yml"
+  workflow_dispatch:
+    inputs:
+      enable_matrix:
+        description: "Build with --features matrix (matrix-sdk + vodozemac)"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake clang
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            gateway/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('gateway/Cargo.lock') }}
+
+      - name: Run gateway unit tests
+        working-directory: gateway
+        run: cargo test --locked
+
+      - name: Build release binary (Ubuntu 24.04 x86_64)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/gateway/target
+        run: |
+          if [ "${{ inputs.enable_matrix }}" = "true" ]; then
+            ./scripts/build-gateway.sh --matrix
+          else
+            ./scripts/build-gateway.sh
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aimee-gateway-linux-x86_64
+          path: |
+            dist/linux-x86_64/aimee-gateway-linux-x86_64.tar.gz
+            dist/linux-x86_64/aimee-gateway.sha256
+            dist/linux-x86_64/build-manifest.json
