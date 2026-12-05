@@ -217,10 +217,13 @@ async def test_actuation_pipeline_order_and_typing_cap() -> None:
 @pytest.mark.asyncio
 async def test_engine_dm_reply_persists_ai_bubbles_to_sqlite(tmp_path: Path) -> None:
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         AIMEE_HOMESERVER_URL="https://matrix.example.com",
         AIMEE_DB_PATH=tmp_path / "engine_phase1.db",
         AIMEE_CHARACTERS_DIR=Path(__file__).resolve().parents[2] / "characters",
         AIMEE_CONTROL_ROOM_ID="!ctrl:matrix.example.com",
+        AIMEE_LLM_BASE_URL="",
+        AIMEE_LLM_API_KEY="",
     )
     engine = AimeeEngine(settings)
     await engine.startup()
