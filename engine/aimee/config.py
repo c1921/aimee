@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     control_room_id: str = Field(default="", alias="AIMEE_CONTROL_ROOM_ID")
     human_user_ids: str = Field(default="@you:yourdomain.com", alias="AIMEE_HUMAN_USER_IDS")
+    user_display_names: str = Field(default="", alias="AIMEE_USER_DISPLAY_NAMES")
 
     homeserver_url: str = Field(default="https://matrix.yourdomain.com", alias="AIMEE_HOMESERVER_URL")
     tuwunel_reg_token: str = Field(default="", alias="AIMEE_TUWUNEL_REG_TOKEN")
@@ -35,9 +36,13 @@ class Settings(BaseSettings):
     llm_base_url: str = Field(default="", alias="AIMEE_LLM_BASE_URL")
     llm_api_key: str = Field(default="", alias="AIMEE_LLM_API_KEY")
     arbiter_model: str = Field(default="", alias="AIMEE_ARBITER_MODEL")
+    state_model: str = Field(default="", alias="AIMEE_STATE_MODEL")
     chat_model: str = Field(default="", alias="AIMEE_CHAT_MODEL")
     embedding_model: str = Field(default="", alias="AIMEE_EMBEDDING_MODEL")
     tts_endpoint: str = Field(default="", alias="AIMEE_TTS_ENDPOINT")
+
+    l1_history_limit: int = Field(default=60, alias="AIMEE_L1_HISTORY_LIMIT")
+    l1_max_turns: int = Field(default=30, alias="AIMEE_L1_MAX_TURNS")
 
     log_level: str = Field(default="INFO", alias="AIMEE_LOG_LEVEL")
 
@@ -52,3 +57,21 @@ class Settings(BaseSettings):
     @property
     def human_id_set(self) -> set[str]:
         return {uid.strip() for uid in self.human_user_ids.split(",") if uid.strip()}
+
+    @property
+    def effective_state_model(self) -> str:
+        return self.state_model.strip() or self.arbiter_model.strip() or self.chat_model.strip()
+
+    @property
+    def parsed_user_display_names(self) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        for item in self.user_display_names.split(","):
+            entry = item.strip()
+            if not entry or "=" not in entry:
+                continue
+            uid, name = entry.split("=", 1)
+            uid = uid.strip()
+            name = name.strip()
+            if uid and name:
+                mapping[uid] = name
+        return mapping
