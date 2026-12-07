@@ -1,8 +1,47 @@
 from __future__ import annotations
 
-from typing import Literal
+import logging
+import re
+from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, Field
+
+from aimee.llm.client import OpenAICompatibleLLMClient
+
+logger = logging.getLogger(__name__)
+
+# Matches explicit @mentions in plain text (supports MXIDs, ASCII localparts, and CJK nicknames)
+_TEXT_AT_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9._=/+-]+(?::[A-Za-z0-9.-]+(?::\d+)?)?|[\u4e00-\u9fffA-Za-z0-9_-]{1,24})"
+)
+
+_ARBITER_SYSTEM_PROMPT = (
+    "你是多角色沉浸式加密群聊的【中央导演仲裁器】。\n"
+    "你需要综合最近群聊记录、房间场景设定、在场角色的性格/心情/状态，以及剩余连续 AI 发言预算，"
+    "在极短时间内输出一个严格合法的 JSON 决策对象，决定此刻是否由某位角色回应、仅吃瓜点赞，或保持沉默。\n\n"
+    "【决策类型】\n"
+    "1. `ignore`（保持沉默）：\n"
+    "   - 无关闲聊、人类在自言自语或纯过渡敷衍语（如“嗯”“等下”“我去倒杯水”“哈哈”）；\n"
+    "   - 人类之间在聊与在场角色无关的事，插嘴会显得突兀；\n"
+    "   - 话题已自然结束，没有继续接话的必要。\n"
+    "2. `react`（吃瓜点赞 / 轻量微交互）：\n"
+    "   - 值得围观、捧场、调侃或表达情绪（如发了好笑的梗、分享小喜讯、日常吐槽），"
+    "但不需要长篇回复刷屏时，选 1 位最贴合的角色回一个 Unicode 表情（如 😂、👀、👍、🔥、🎉、🍿、❤️、😮）。\n"
+    "3. `reply`（角色发言）：\n"
+    "   - 群里抛出提问、邀约、情绪倾诉、角色擅长的话题，或受房间导演场景推动需要接话时；\n"
+    "   - `primary_account`：只选最贴合性格/专长/当前状态的 1 位主讲角色（绝不抢话）；\n"
+    "   - `followup_account`（可选接力捧哏）：**必须克制使用**。仅当 `remaining_ai_turns >= 2` 且话题很热闹、"
+    "另一位性格反差角色有很强的自然接梗/吐槽/捧哏动机时才填写（且必须与 `primary_account` 不同），否则填 `null`；\n"
+    "   - `reply_to_msg_index`：希望精准引用回复（或点赞）的历史消息编号（1..N 的整数），默认指向最新相关消息编号。\n\n"
+    "【输出格式（只输出 JSON，禁止 Markdown 代码块或额外解释）】\n"
+    '{"decision": "ignore" | "react" | "reply", '
+    '"primary_account": "候选角色 account_id 或 null", '
+    '"followup_account": "候选角色 account_id 或 null", '
+    '"reaction_emoji": "单个表情符号或 null", '
+    '"reply_to_msg_index": 整数或null, '
+    '"reason": "一句简短中文理由"}'
+)
 
 
 class ArbiterResult(BaseModel):
@@ -10,19 +49,183 @@ class ArbiterResult(BaseModel):
     primary_account: str | None = None
     followup_account: str | None = None
     reaction_emoji: str | None = None
+    reply_to_event_id: str | None = None
     reason: str = ""
 
 
 class CandidateBrief(BaseModel):
     account_id: str
     display_name: str
-    mood: str
-    energy: int
+    personality_summary: str = ""
+    mood: str = ""
+    location: str = ""
+    activity: str = ""
+    energy: int = 80
     tags: list[str] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
+
+
+def _localpart(account_id: str) -> str:
+    return account_id.strip().lstrip("@").split(":", 1)[0].lower()
+
+
+def _resolve_candidate_account(raw: Any, candidates: list[CandidateBrief]) -> str | None:
+    """Resolves a raw account_id / display_name / alias / shorthand to an exact candidate account_id."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in {"null", "none", "n/a", "无"}:
+        return None
+
+    low = cleaned.lower()
+    bare = cleaned.lstrip("@").strip().lower()
+    bare_local = bare.split(":", 1)[0]
+
+    # 1. Exact account_id
+    for cand in candidates:
+        if cand.account_id.lower() == low:
+            return cand.account_id
+
+    # 2. Exact localpart / display_name / alias
+    exact: list[str] = []
+    for cand in candidates:
+        cand_local = _localpart(cand.account_id)
+        names = {
+            cand_local,
+            cand.display_name.strip().lower(),
+            *(a.lstrip("@").strip().lower() for a in cand.aliases),
+        }
+        if bare in names or bare_local in names or low in names:
+            exact.append(cand.account_id)
+    if len(exact) == 1:
+        return exact[0]
+
+    # 3. Unambiguous segment / suffix match (e.g. "luna" -> "@test-luna:...")
+    fuzzy: list[str] = []
+    for cand in candidates:
+        cand_local = _localpart(cand.account_id)
+        segments = re.split(r"[-_.\s()]+", f"{cand_local} {cand.display_name.lower()}")
+        if bare_local in segments or cand_local.endswith((f"-{bare_local}", f"_{bare_local}")):
+            fuzzy.append(cand.account_id)
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+
+    return None
+
+
+def detect_explicit_mentions(
+    body: str,
+    protocol_mentions: list[str],
+    candidates: list[CandidateBrief],
+) -> list[str]:
+    """Combines Matrix `m.mentions` pills and `@`-prefixed text mentions filtered to present candidates."""
+    matched: list[str] = []
+    cand_by_lower = {c.account_id.lower(): c.account_id for c in candidates}
+
+    for raw_m in protocol_mentions:
+        exact = cand_by_lower.get(raw_m.strip().lower())
+        if exact and exact not in matched:
+            matched.append(exact)
+
+    if body:
+        for match in _TEXT_AT_MENTION_RE.finditer(body):
+            token = match.group(1).strip()
+            resolved = _resolve_candidate_account(token, candidates)
+            if resolved and resolved not in matched:
+                matched.append(resolved)
+
+    return matched
+
+
+def _sanitize_reaction_emoji(raw: Any) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 12:
+        return None
+    # Reject ASCII prose/null tokens masquerading as emoji
+    if re.fullmatch(r"[A-Za-z0-9_.\-\s]+", cleaned):
+        return None
+    if any(ch.isspace() for ch in cleaned):
+        cleaned = cleaned.split()[0]
+    return cleaned if cleaned and len(cleaned) <= 12 else None
+
+
+def build_arbiter_messages(
+    *,
+    room_id: str,
+    recent_messages: list[dict[str, Any]],
+    candidates: list[CandidateBrief],
+    scene_context: str = "",
+    remaining_ai_turns: int = 2,
+) -> tuple[list[dict[str, str]], dict[int, str]]:
+    """Builds compact arbiter prompt messages and a 1-based index -> event_id lookup table."""
+    non_ooc = [
+        m for m in recent_messages if str(m.get("sender_type") or "human") != "ooc"
+    ][-15:]
+
+    idx_to_event_id: dict[int, str] = {}
+    history_lines: list[str] = []
+    for idx, msg in enumerate(non_ooc, start=1):
+        ev_id = str(msg.get("event_id") or "").strip()
+        if ev_id:
+            idx_to_event_id[idx] = ev_id
+        sender = str(msg.get("sender_name") or msg.get("sender") or "成员").strip()
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        history_lines.append(f"[{idx}] {sender}: {content}")
+
+    cand_lines: list[str] = []
+    for cand in candidates:
+        parts = [f"- account_id={cand.account_id} | 名称={cand.display_name}"]
+        if cand.personality_summary:
+            parts.append(f"性格={cand.personality_summary}")
+        if cand.mood:
+            parts.append(f"心情={cand.mood}")
+        if cand.activity:
+            parts.append(f"状态={cand.activity}")
+        parts.append(f"精力={cand.energy}/100")
+        if cand.tags:
+            parts.append(f"标签={','.join(cand.tags[:5])}")
+        cand_lines.append(" | ".join(parts))
+
+    sections = [
+        f"【房间】{room_id}（人机混合群聊）",
+        f"【剩余连续 AI 发言预算】remaining_ai_turns = {remaining_ai_turns}"
+        + ("（禁止填写 followup_account，必须为 null）" if remaining_ai_turns < 2 else ""),
+    ]
+    if scene_context.strip():
+        sections.append(f"【当前房间场景/导演设定】\n{scene_context.strip()}")
+    sections.append("【在场候选角色】\n" + "\n".join(cand_lines))
+    sections.append(
+        "【最近群聊记录（按时间顺序，最多 15 条）】\n"
+        + ("\n".join(history_lines) if history_lines else "（暂无记录）")
+    )
+    sections.append("请针对最新群聊动态输出决策 JSON：")
+
+    messages = [
+        {"role": "system", "content": _ARBITER_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(sections)},
+    ]
+    return messages, idx_to_event_id
 
 
 class DirectorArbiter:
-    """Lightweight model central arbiter (ignore / react / reply)."""
+    """Lightweight model central arbiter (ignore / react / reply + optional followup)."""
+
+    def __init__(
+        self,
+        *,
+        llm: OpenAICompatibleLLMClient | None = None,
+        arbiter_model: str = "",
+        max_tokens: int = 300,
+        temperature: float = 0.2,
+    ) -> None:
+        self.llm = llm
+        self.arbiter_model = arbiter_model.strip()
+        self.max_tokens = max_tokens
+        self.temperature = temperature
 
     async def arbitrate(
         self,
@@ -30,31 +233,136 @@ class DirectorArbiter:
         room_id: str,
         is_direct: bool,
         mentions: list[str],
-        recent_messages: list[dict[str, str]],
+        recent_messages: list[dict[str, Any]],
         candidates: list[CandidateBrief],
+        trigger_event_id: str | None = None,
+        trigger_body: str = "",
+        scene_context: str = "",
+        remaining_ai_turns: int = 2,
     ) -> ArbiterResult:
         if not candidates:
             return ArbiterResult(decision="ignore", reason="no visible candidates")
 
-        # Mentioned character gets priority; DM always routes to visible candidate.
-        for account_id in mentions:
-            if any(c.account_id == account_id for c in candidates):
-                return ArbiterResult(
-                    decision="reply",
-                    primary_account=account_id,
-                    reason="explicitly mentioned",
-                )
+        if remaining_ai_turns <= 0:
+            return ArbiterResult(decision="ignore", reason="no remaining ai turns")
 
+        # 1. 1-on-1 DM always routes directly to the visible character (no quote clutter)
         if is_direct:
             return ArbiterResult(
                 decision="reply",
                 primary_account=candidates[0].account_id,
+                reply_to_event_id=None,
                 reason="direct message",
             )
 
-        # TODO: Call configured low-latency arbiter LLM with recent 15 messages & candidate briefs.
-        _ = (room_id, recent_messages)
+        # 2. Explicit @mention priority in group chat (deterministic, prevents hijacking)
+        explicit = detect_explicit_mentions(trigger_body, mentions, candidates)
+        if explicit:
+            primary = explicit[0]
+            followup = explicit[1] if (len(explicit) >= 2 and remaining_ai_turns >= 2) else None
+            return ArbiterResult(
+                decision="reply",
+                primary_account=primary,
+                followup_account=followup,
+                reply_to_event_id=trigger_event_id,
+                reason="explicitly mentioned",
+            )
+
+        # 3. Group chat arbitration via configured fast small LLM
+        if self.llm is None or not self.llm.is_configured_for(self.arbiter_model):
+            return ArbiterResult(
+                decision="ignore",
+                reason="arbiter LLM not configured; defaulting to ignore in group room",
+            )
+
+        prompt_messages, idx_to_event_id = build_arbiter_messages(
+            room_id=room_id,
+            recent_messages=recent_messages,
+            candidates=candidates,
+            scene_context=scene_context,
+            remaining_ai_turns=remaining_ai_turns,
+        )
+
+        try:
+            raw = await self.llm.complete_json(
+                prompt_messages,
+                model=self.arbiter_model or None,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+        except (RuntimeError, httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
+            logger.warning("arbiter LLM call failed for room=%s: %s", room_id, exc)
+            return ArbiterResult(decision="ignore", reason=f"arbiter LLM error: {exc}")
+
+        return self._parse_llm_decision(
+            raw,
+            candidates=candidates,
+            idx_to_event_id=idx_to_event_id,
+            trigger_event_id=trigger_event_id,
+            remaining_ai_turns=remaining_ai_turns,
+        )
+
+    def _parse_llm_decision(
+        self,
+        raw: dict[str, Any],
+        *,
+        candidates: list[CandidateBrief],
+        idx_to_event_id: dict[int, str],
+        trigger_event_id: str | None,
+        remaining_ai_turns: int,
+    ) -> ArbiterResult:
+        decision_str = str(raw.get("decision") or "ignore").strip().lower()
+        reason = str(raw.get("reason") or "").strip()[:160]
+
+        if decision_str not in {"ignore", "react", "reply"}:
+            return ArbiterResult(decision="ignore", reason=f"invalid arbiter decision: {decision_str}")
+
+        if decision_str == "ignore":
+            return ArbiterResult(decision="ignore", reason=reason or "arbiter chose ignore")
+
+        primary = _resolve_candidate_account(raw.get("primary_account"), candidates)
+        if primary is None:
+            return ArbiterResult(
+                decision="ignore",
+                reason=f"invalid primary_account in arbiter output ({raw.get('primary_account')})",
+            )
+
+        # Resolve target event_id from 1-based message index (falls back to trigger_event_id)
+        target_event_id = trigger_event_id
+        raw_idx = raw.get("reply_to_msg_index")
+        if raw_idx is not None:
+            try:
+                parsed_idx = int(raw_idx)
+                if parsed_idx in idx_to_event_id:
+                    target_event_id = idx_to_event_id[parsed_idx]
+            except (TypeError, ValueError):
+                pass
+
+        if decision_str == "react":
+            emoji = _sanitize_reaction_emoji(raw.get("reaction_emoji"))
+            if not emoji:
+                return ArbiterResult(
+                    decision="ignore",
+                    reason="arbiter chose react without a valid emoji",
+                )
+            return ArbiterResult(
+                decision="react",
+                primary_account=primary,
+                reaction_emoji=emoji,
+                reply_to_event_id=target_event_id,
+                reason=reason or "arbiter chose react",
+            )
+
+        followup: str | None = None
+        if remaining_ai_turns >= 2:
+            cand_followup = _resolve_candidate_account(raw.get("followup_account"), candidates)
+            if cand_followup and cand_followup != primary:
+                followup = cand_followup
+
         return ArbiterResult(
-            decision="ignore",
-            reason="arbiter LLM not configured; defaulting to ignore in group room",
+            decision="reply",
+            primary_account=primary,
+            followup_account=followup,
+            reply_to_event_id=target_event_id,
+            reason=reason or "arbiter chose reply",
         )

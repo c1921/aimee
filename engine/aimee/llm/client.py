@@ -83,6 +83,17 @@ def _merge_l1_turns(
     max_turns: int,
 ) -> list[dict[str, str]]:
     """Merges consecutive bubbles from the same role into alternating user/assistant turns."""
+    by_event_id: dict[str, tuple[str, str]] = {}
+    for msg in recent_messages:
+        if msg.get("sender_type", "human") == "ooc":
+            continue
+        ev_id = str(msg.get("event_id") or "").strip()
+        text = str(msg.get("content") or "").strip()
+        if ev_id and text:
+            sname = str(msg.get("sender_name") or msg.get("sender_id") or "对方").strip()
+            snippet = text if len(text) <= 28 else f"{text[:27]}…"
+            by_event_id[ev_id] = (sname, snippet)
+
     merged: list[dict[str, str]] = []
     for msg in recent_messages:
         sender_type = msg.get("sender_type", "human")
@@ -99,7 +110,12 @@ def _merge_l1_turns(
                 merged.append({"role": "assistant", "content": content})
         else:
             sender_name = str(msg.get("sender_name") or msg.get("sender_id") or "对方").strip()
-            line = f"{sender_name}: {content}"
+            reply_to_id = str(msg.get("reply_to_id") or "").strip()
+            if reply_to_id and reply_to_id in by_event_id:
+                q_sender, q_snippet = by_event_id[reply_to_id]
+                line = f"{sender_name}（回复 {q_sender}「{q_snippet}」）: {content}"
+            else:
+                line = f"{sender_name}: {content}"
             if merged and merged[-1]["role"] == "user":
                 merged[-1]["content"] = f"{merged[-1]['content']}\n{line}"
             else:
@@ -120,6 +136,9 @@ def build_chat_messages(
     relationship: dict[str, Any] | None = None,
     active_speaker_name: str = "对方",
     max_turns: int = 30,
+    is_direct: bool = True,
+    present_members: list[str] | None = None,
+    is_followup: bool = False,
 ) -> list[dict[str, str]]:
     """Builds OpenAI-compatible chat messages from character card, dynamic state, relationship, lore, and L1 history."""
     char_name = character.chat_name
@@ -183,6 +202,20 @@ def build_chat_messages(
         persona_parts.append(
             f"【导演戏外提示（自然融入剧情，不要直接提及此提示）】\n{_expand(ooc_directive)}"
         )
+
+    if not is_direct:
+        group_lines = ["【群聊场景】"]
+        if present_members:
+            group_lines.append("当前在场成员：" + "、".join(present_members))
+        group_lines.append(
+            "这是多人实时群聊，请结合上下文自然接话：保持简短（1 到 3 条短气泡），"
+            "切忌复读或照搬别人刚刚说过的观点与句子，也不要代替别人表态。"
+        )
+        if is_followup:
+            group_lines.append(
+                "你现在是在群里另一位伙伴发言后的顺势接力/捧哏，请用 1 到 2 条短气泡自然接梗、调侃或补充，切忌长篇大论。"
+            )
+        persona_parts.append("\n".join(group_lines))
 
     if character.mes_example:
         persona_parts.append(f"【对话风格参考】\n{_expand(character.mes_example)}")
@@ -329,6 +362,9 @@ class OpenAICompatibleLLMClient:
         relationship: dict[str, Any] | None = None,
         active_speaker_name: str = "对方",
         max_turns: int = 30,
+        is_direct: bool = True,
+        present_members: list[str] | None = None,
+        is_followup: bool = False,
     ) -> str:
         if not self.is_configured:
             raise RuntimeError(
@@ -344,6 +380,9 @@ class OpenAICompatibleLLMClient:
             relationship=relationship,
             active_speaker_name=active_speaker_name,
             max_turns=max_turns,
+            is_direct=is_direct,
+            present_members=present_members,
+            is_followup=is_followup,
         )
         return await self._post_completion(
             messages=messages,

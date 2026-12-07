@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     l1_history_limit: int = Field(default=60, alias="AIMEE_L1_HISTORY_LIMIT")
     l1_max_turns: int = Field(default=30, alias="AIMEE_L1_MAX_TURNS")
 
+    group_debounce_ms: int = Field(default=600, alias="AIMEE_GROUP_DEBOUNCE_MS")
+    group_followup_gap_s: float = Field(default=1.5, alias="AIMEE_GROUP_FOLLOWUP_GAP_S")
+    max_consecutive_ai_turns: int = Field(default=2, alias="AIMEE_MAX_AI_TURNS")
+
     log_level: str = Field(default="INFO", alias="AIMEE_LOG_LEVEL")
 
     @model_validator(mode="after")
@@ -57,6 +61,10 @@ class Settings(BaseSettings):
     @property
     def human_id_set(self) -> set[str]:
         return {uid.strip() for uid in self.human_user_ids.split(",") if uid.strip()}
+
+    @property
+    def effective_arbiter_model(self) -> str:
+        return self.arbiter_model.strip() or self.state_model.strip() or self.chat_model.strip()
 
     @property
     def effective_state_model(self) -> str:
