@@ -360,9 +360,20 @@ async fn dispatch_command(state: &GatewayState, cmd: OutboundAction) -> CmdAckEv
             }).await
         }
         OutboundAction::AccountPresence { account_id, status, .. } => {
-            with_hot_client(state, &account_id, |c| async move {
-                c.set_presence(&status).await.map(|_| None)
-            }).await
+            if status.trim().eq_ignore_ascii_case("offline")
+                && state.pool.get_hot_client(&account_id).await.is_none()
+            {
+                info!(
+                    %account_id,
+                    "skipping offline presence sync for already-cold account"
+                );
+                Ok(None)
+            } else {
+                with_hot_client(state, &account_id, |c| async move {
+                    c.set_presence(&status).await.map(|_| None)
+                })
+                .await
+            }
         }
     };
 
@@ -474,6 +485,56 @@ mod tests {
             emoji: " ".into(),
         };
         let bad_ack = dispatch_command(&state, bad_react_cmd).await;
+        assert!(!bad_ack.ok);
+        assert!(bad_ack.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn dispatch_account_presence_skips_cold_offline_and_validates_status() {
+        let dir = std::env::temp_dir().join("aimee_ipc_presence_test");
+        let creds = dir.join("nonexistent_accounts.json");
+        let (tx, rx) = mpsc::channel(16);
+        let dedup = Arc::new(DedupAggregator::new(150, tx.clone()));
+        let pool = Arc::new(PoolManager::new(
+            4,
+            "https://matrix.example.com".into(),
+            dir.clone(),
+            creds,
+            Arc::clone(&dedup),
+        ));
+        let media = Arc::new(MediaBridge::new(dir));
+        pool.register_account("@test-kai:matrix.example.com".into(), PoolPolicy::Auto)
+            .await;
+
+        let state = GatewayState::new("tok".into(), Arc::clone(&pool), dedup, media, tx, rx);
+
+        // Cold account receiving offline presence must NOT be woken into hot pool
+        let offline_cmd = OutboundAction::AccountPresence {
+            cmd_id: "cmd_pres_off".into(),
+            account_id: "@test-kai:matrix.example.com".into(),
+            status: "offline".into(),
+        };
+        let offline_ack = dispatch_command(&state, offline_cmd).await;
+        assert!(offline_ack.ok);
+        assert!(pool.get_hot_client("@test-kai:matrix.example.com").await.is_none());
+
+        // Online presence wakes the account and succeeds
+        let online_cmd = OutboundAction::AccountPresence {
+            cmd_id: "cmd_pres_on".into(),
+            account_id: "@test-kai:matrix.example.com".into(),
+            status: "online".into(),
+        };
+        let online_ack = dispatch_command(&state, online_cmd).await;
+        assert!(online_ack.ok);
+        assert!(pool.get_hot_client("@test-kai:matrix.example.com").await.is_some());
+
+        // Invalid status must fail cleanly
+        let bad_pres_cmd = OutboundAction::AccountPresence {
+            cmd_id: "cmd_pres_bad".into(),
+            account_id: "@test-kai:matrix.example.com".into(),
+            status: "invisible".into(),
+        };
+        let bad_ack = dispatch_command(&state, bad_pres_cmd).await;
         assert!(!bad_ack.ok);
         assert!(bad_ack.error.is_some());
     }

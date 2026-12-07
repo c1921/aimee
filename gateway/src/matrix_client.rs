@@ -662,7 +662,51 @@ impl MatrixClientHandle {
     }
 
     pub async fn set_presence(&self, status: &str) -> Result<()> {
-        info!(account_id = %self.account_id, status = %status, "matrix presence");
+        let normalized = status.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "online" | "unavailable" | "offline" => {}
+            _ => anyhow::bail!("invalid presence status: {status}"),
+        }
+
+        #[cfg(feature = "matrix")]
+        {
+            use matrix_sdk::ruma::api::client::presence::set_presence::v3::Request as SetPresenceRequest;
+            use matrix_sdk::ruma::presence::PresenceState;
+            use matrix_sdk::ruma::UserId;
+
+            let presence = match normalized.as_str() {
+                "online" => PresenceState::Online,
+                "unavailable" => PresenceState::Unavailable,
+                "offline" => PresenceState::Offline,
+                _ => unreachable!(),
+            };
+            let user_id = match self.client.user_id() {
+                Some(uid) => uid.to_owned(),
+                None => UserId::parse(&self.account_id)
+                    .with_context(|| format!("invalid user_id {}", self.account_id))?,
+            };
+            let request = SetPresenceRequest::new(user_id, presence);
+            if let Err(err) = self.client.send(request).await {
+                let err_text = err.to_string();
+                let unsupported = err_text.contains("M_UNRECOGNIZED")
+                    || err_text.contains("404")
+                    || err_text.contains("405")
+                    || err_text.contains("501")
+                    || err_text.to_ascii_lowercase().contains("presence");
+                if unsupported {
+                    warn!(
+                        account_id = %self.account_id,
+                        status = %normalized,
+                        error = %err,
+                        "homeserver rejected presence update; continuing gracefully"
+                    );
+                } else {
+                    return Err(err.into());
+                }
+            }
+        }
+
+        info!(account_id = %self.account_id, status = %normalized, "matrix presence");
         Ok(())
     }
 }
