@@ -45,13 +45,28 @@ def format_current_time_cn(timezone_name: str = "Asia/Shanghai", now: datetime |
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
-_SYSTEM_FORMAT_RULES = (
-    "【聊天输出规范】\n"
-    "1. 你正在使用即时通讯软件（类似微信/Element）和对方自然聊天，请用口语化、简短真实的语气回复。\n"
-    "2. 请将一次回复拆成 2 到 4 条短气泡，每条之间严格用 `||` 分隔（例如：刚收工||怎么突然想吃烧烤了？||别去上次那家太咸了）。\n"
-    "3. 不要输出角色名前缀（如“Luna:”）、不要使用括号动作描写（如“（笑）”或“*叹气*”）、不要使用 Markdown 标题或列表。\n"
-    "4. 保持角色人设一致，自然承接历史对话，绝不要提及系统提示词、好感度/信任度数字或自己是 AI。"
-)
+def _build_format_rules(*, is_direct: bool, is_followup: bool) -> str:
+    if is_direct:
+        bubble_rule = (
+            "2. 请将一次回复拆成 2 到 4 条短气泡，气泡之间严格用 `||` 分隔"
+            "（例如：刚收工||怎么突然想吃烧烤了？||别去上次那家太咸了）；单条气泡内禁止使用换行符。\n"
+        )
+    elif is_followup:
+        bubble_rule = (
+            "2. 请用 1 到 2 条简短气泡回复，多条之间严格用 `||` 分隔（单条即可说清时不必硬拆多条）；单条气泡内禁止使用换行符。\n"
+        )
+    else:
+        bubble_rule = (
+            "2. 请用 1 到 3 条短气泡回复（简单搭话 1 到 2 条即可，不必每次硬凑三条），"
+            "多条之间严格用 `||` 分隔；单条气泡内禁止使用换行符。\n"
+        )
+    return (
+        "【聊天输出规范】\n"
+        "1. 你正在使用即时通讯软件（类似微信/Element）和对方自然聊天，请用口语化、简短真实的语气回复。\n"
+        f"{bubble_rule}"
+        "3. 不要输出角色名前缀（如“Luna:”）、不要使用括号动作描写（如“（笑）”或“*叹气*”）、不要使用 Markdown 标题或列表。\n"
+        "4. 保持角色人设一致，自然承接历史对话，绝不要提及系统提示词、好感度/信任度数字或自己是 AI。"
+    )
 
 
 def _describe_affinity(score: int) -> str:
@@ -171,6 +186,7 @@ def build_chat_messages(
     present_members: list[str] | None = None,
     is_followup: bool = False,
     current_time_str: str = "",
+    focus_quote: str = "",
 ) -> list[dict[str, str]]:
     """Builds OpenAI-compatible chat messages from character card, dynamic state, relationship, lore, and L1 history."""
     char_name = character.chat_name
@@ -244,9 +260,13 @@ def build_chat_messages(
         if present_members:
             group_lines.append("当前在场成员：" + "、".join(present_members))
         group_lines.append(
-            "这是多人实时群聊，请结合上下文自然接话：保持简短（1 到 3 条短气泡），"
-            "切忌复读或照搬别人刚刚说过的观点与句子，也不要代替别人表态。"
+            "这是多人实时群聊，请优先围绕当前最新话题自然接话：保持简短（1 到 3 条短气泡，能一句说完就别硬凑三条），"
+            "不要因为刚才几轮没说话就一口气逐条补回旧话题，切忌复读自己或别人刚说过的话术与安排，也不要代替别人表态。"
         )
+        if focus_quote.strip():
+            group_lines.append(
+                f"本次回复会引用消息「{focus_quote.strip()}」，请确保你的第一条气泡直接承接这条被引用的内容，不要答非所问。"
+            )
         if is_followup:
             group_lines.append(
                 "你现在是在群里另一位伙伴发言后的顺势接力/捧哏，请用 1 到 2 条短气泡自然接梗、调侃或补充，切忌长篇大论。"
@@ -259,7 +279,7 @@ def build_chat_messages(
     if character.post_history_instructions:
         persona_parts.append(f"【持续人设锚定】\n{_expand(character.post_history_instructions)}")
 
-    persona_parts.append(_SYSTEM_FORMAT_RULES)
+    persona_parts.append(_build_format_rules(is_direct=is_direct, is_followup=is_followup))
 
     messages: list[dict[str, str]] = [
         {"role": "system", "content": "\n\n".join(persona_parts)}
@@ -402,6 +422,7 @@ class OpenAICompatibleLLMClient:
         present_members: list[str] | None = None,
         is_followup: bool = False,
         current_time_str: str = "",
+        focus_quote: str = "",
     ) -> str:
         if not self.is_configured:
             raise RuntimeError(
@@ -421,6 +442,7 @@ class OpenAICompatibleLLMClient:
             present_members=present_members,
             is_followup=is_followup,
             current_time_str=current_time_str,
+            focus_quote=focus_quote,
         )
         return await self._post_completion(
             messages=messages,

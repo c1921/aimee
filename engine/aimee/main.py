@@ -27,7 +27,13 @@ from aimee.memory.summarizer import IdleSummarizer
 from aimee.persona.identity import IdentityMapper, resolve_character_ref
 from aimee.persona.loader import LoadedCharacter, PersonaLoader
 from aimee.persona.state_machine import PersonaStateMachine
-from aimee.protocol import PoolWakeCmd, RoomMessageEvent, RoomSendReactionCmd, RoomSendTextCmd
+from aimee.protocol import (
+    PoolWakeCmd,
+    RoomMessageEvent,
+    RoomReadCmd,
+    RoomSendReactionCmd,
+    RoomSendTextCmd,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -506,6 +512,32 @@ class AimeeEngine:
             str(scene_ctx.get("ooc_directive") or "")
         )
 
+        focus_quote = ""
+        if not is_direct and reply_to_event_id:
+            for msg in reversed(sanitized_history):
+                if str(msg.get("event_id") or "") == reply_to_event_id:
+                    q_sender = str(msg.get("sender_name") or "对方").strip()
+                    q_content = str(msg.get("content") or "").strip()
+                    if q_content:
+                        snippet = q_content if len(q_content) <= 40 else f"{q_content[:39]}…"
+                        focus_quote = f"{q_sender}: {snippet}"
+                    break
+
+        # Send early m.read in group rooms right after arbitration so users get faster feedback
+        early_read_sent = False
+        if not is_direct and trigger_event_id:
+            try:
+                await self.ipc.send_command(
+                    RoomReadCmd(
+                        account_id=char.account_id,
+                        room_id=room_id,
+                        event_id=trigger_event_id,
+                    )
+                )
+                early_read_sent = True
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                logger.debug("early m.read failed for %s in %s: %s", char.account_id, room_id, exc)
+
         current_time_str = format_current_time_cn(self.settings.timezone)
         try:
             raw_reply = await self.llm.generate_reply(
@@ -521,6 +553,7 @@ class AimeeEngine:
                 present_members=None if is_direct else present_members,
                 is_followup=is_followup,
                 current_time_str=current_time_str,
+                focus_quote=focus_quote,
             )
         except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             logger.error("LLM reply generation failed for %s: %s", char.account_id, exc)
@@ -530,6 +563,7 @@ class AimeeEngine:
         self._active_ai_senders.add(active_key)
         base_lo, base_hi = self.actuation.read_delay_range
         group_read_range = None if is_direct else (min(0.5, base_lo), min(1.5, base_hi))
+        group_max_bubbles = None if is_direct else (2 if is_followup else 3)
         try:
             sent_bubbles = await self.actuation.send_humanized_reply(
                 account_id=char.account_id,
@@ -538,6 +572,8 @@ class AimeeEngine:
                 raw_reply=raw_reply,
                 reply_to_event_id=reply_to_event_id,
                 read_delay_range=group_read_range,
+                skip_read_receipt=early_read_sent,
+                max_bubbles=group_max_bubbles,
             )
             for sent_event_id, _ in sent_bubbles:
                 self._remember_own_event(sent_event_id)
@@ -836,11 +872,7 @@ class AimeeEngine:
                     sender_display_name=sender_display_name,
                     visible_to=event.visible_to,
                 )
-                primary_reply_to = (
-                    None
-                    if event.is_direct
-                    else (decision.reply_to_event_id or event.event_id)
-                )
+                primary_reply_to = None if event.is_direct else decision.reply_to_event_id
 
                 sent_primary = await self._execute_character_reply(
                     char=primary_char,

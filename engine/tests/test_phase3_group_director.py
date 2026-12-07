@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from aimee.actuation.pipeline import ActuationPipeline
+from aimee.actuation.pipeline import ActuationPipeline, split_bubbles
 from aimee.config import Settings
 from aimee.director.arbiter import (
     ArbiterResult,
@@ -25,6 +25,7 @@ from aimee.protocol import (
     CmdAckEvent,
     OutboundCommand,
     RoomMessageEvent,
+    RoomReadCmd,
     RoomSendReactionCmd,
     RoomSendTextCmd,
 )
@@ -700,7 +701,10 @@ async def test_ooc_plot_twist_updates_scene_without_polluting_perspective(tmp_pa
         assert json.loads(room2["scene_context_json"])["ooc_directive"] == "十分钟后来电了，雨也停了"
         sent_texts = [c for c in fake_ipc.sent if isinstance(c, RoomSendTextCmd)]
         assert len(sent_texts) == 2
-        assert sent_texts[0].reply_to == "$ooc_prefix"
+        # Arbiter omitted reply_to_msg_index -> no forced redundant quote on immediately preceding message
+        assert sent_texts[0].reply_to is None
+        read_cmds = [c for c in fake_ipc.sent if isinstance(c, RoomReadCmd)]
+        assert len(read_cmds) == 1 and read_cmds[0].event_id == "$ooc_prefix"
 
         # 4. Clear OOC resets scene directive
         fake_ipc.sent.clear()
@@ -740,13 +744,36 @@ def test_group_chat_prompt_includes_members_quote_context_and_followup_cue() -> 
         present_members=["阿明", "Luna (Test)", "Kai (Test)"],
         is_followup=True,
         current_time_str="2026-12-07 周一 12:55（中午）",
+        focus_quote="阿明: 那换巷尾那家呗",
     )
     sys_prompt = msgs[0]["content"]
     assert "【当前时间】2026-12-07 周一 12:55（中午）" in sys_prompt
     assert "【群聊场景】" in sys_prompt
     assert "阿明、Luna (Test)、Kai (Test)" in sys_prompt
     assert "顺势接力/捧哏" in sys_prompt
+    assert "1 到 2 条简短气泡" in sys_prompt
+    assert "禁止在单条气泡内使用换行符" in sys_prompt or "单条气泡内禁止使用换行符" in sys_prompt
+    assert "阿明: 那换巷尾那家呗" in sys_prompt
     assert "阿明（回复 Luna (Test)「别去上次那家太咸了」）: 那换巷尾那家呗" in msgs[1]["content"]
+
+    # Primary group chat uses 1-3 bubbles rule rather than DM 2-4 rule
+    primary_msgs = build_chat_messages(
+        character=kai,
+        state=None,
+        recent_messages=[],
+        is_direct=False,
+        present_members=["阿明", "Luna (Test)", "Kai (Test)"],
+        is_followup=False,
+    )
+    assert "1 到 3 条短气泡回复" in primary_msgs[0]["content"]
+    assert "2 到 4 条短气泡" not in primary_msgs[0]["content"]
+
+    # Newlines inside LLM replies are split into separate bubbles cleanly
+    assert split_bubbles("围巾我戴着呢\n妹妹这事怎么认识的||别让人尴尬", max_bubbles=3) == [
+        "围巾我戴着呢",
+        "妹妹这事怎么认识的",
+        "别让人尴尬",
+    ]
 
     assert "（" in format_current_time_cn("Asia/Shanghai")
     assert DirectorArbiter().max_tokens == 800
@@ -755,3 +782,79 @@ def test_group_chat_prompt_includes_members_quote_context_and_followup_cue() -> 
     assert guard.remaining_turns(0) == 2
     assert guard.remaining_turns(1) == 1
     assert guard.remaining_turns(2) == 0
+
+
+@pytest.mark.asyncio
+async def test_arbiter_speaker_fairness_and_optional_quote() -> None:
+    cands = _sample_candidates()
+    recent = [
+        {"event_id": "$h1", "sender_id": HUMAN_ID, "sender_name": "阿明", "sender_type": "human", "content": "晚上玩啥"},
+        {"event_id": "$k1", "sender_id": KAI_ID, "sender_name": "Kai (Test)", "sender_type": "ai", "content": "去玩桌游吧"},
+        {"event_id": "$h2", "sender_id": HUMAN_ID, "sender_name": "阿明", "sender_type": "human", "content": "几点开桌"},
+        {"event_id": "$k2", "sender_id": KAI_ID, "sender_name": "Kai (Test)", "sender_type": "ai", "content": "七点半"},
+        {"event_id": "$h3", "sender_id": HUMAN_ID, "sender_name": "阿明", "sender_type": "human", "content": "今天认识了个妹妹"},
+    ]
+    msgs, _ = build_arbiter_messages(
+        room_id=GROUP_ROOM,
+        recent_messages=recent,
+        candidates=cands,
+        remaining_ai_turns=2,
+    )
+    assert "【最近发言分布】" in msgs[1]["content"]
+    assert "已连续主讲 2 轮" in msgs[1]["content"]
+    assert "Luna (Test)" in msgs[1]["content"]
+
+    llm = OpenAICompatibleLLMClient(
+        base_url="https://llm.example.com/v1",
+        api_key="test-key",
+        model="chat-model",
+    )
+    arbiter = DirectorArbiter(llm=llm, arbiter_model="fast-arbiter-model")
+    responses: list[dict[str, Any]] = [
+        {
+            "decision": "reply",
+            "primary_account": LUNA_ID,
+            "followup_account": KAI_ID,
+            "reply_to_msg_index": None,
+            "reason": "顺着最新一条接话无需引用",
+        },
+        {
+            "decision": "react",
+            "primary_account": KAI_ID,
+            "reaction_emoji": "👀",
+            "reply_to_msg_index": None,
+            "reason": "吃瓜围观",
+        },
+    ]
+
+    async def _fake_json(prompt_msgs: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+        _ = (prompt_msgs, kwargs)
+        return responses.pop(0)
+
+    llm.complete_json = _fake_json  # type: ignore[method-assign]
+
+    res_no_quote = await arbiter.arbitrate(
+        room_id=GROUP_ROOM,
+        is_direct=False,
+        mentions=[],
+        recent_messages=recent,
+        candidates=cands,
+        trigger_event_id="$h3",
+        trigger_body="今天认识了个妹妹",
+    )
+    assert res_no_quote.decision == "reply"
+    assert res_no_quote.primary_account == LUNA_ID
+    assert res_no_quote.followup_account == KAI_ID
+    assert res_no_quote.reply_to_event_id is None
+
+    res_react_fallback = await arbiter.arbitrate(
+        room_id=GROUP_ROOM,
+        is_direct=False,
+        mentions=[],
+        recent_messages=recent,
+        candidates=cands,
+        trigger_event_id="$h3",
+        trigger_body="今天认识了个妹妹",
+    )
+    assert res_react_fallback.decision == "react"
+    assert res_react_fallback.reply_to_event_id == "$h3"

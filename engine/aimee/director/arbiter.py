@@ -18,22 +18,28 @@ _TEXT_AT_MENTION_RE = re.compile(
 
 _ARBITER_SYSTEM_PROMPT = (
     "你是多角色沉浸式加密群聊的【中央导演仲裁器】。\n"
-    "你需要综合最近群聊记录、房间场景设定、在场角色的性格/心情/状态，以及剩余连续 AI 发言预算，"
+    "你需要综合最近群聊记录、房间场景设定、最近发言分布、在场角色的性格/心情/状态，以及剩余连续 AI 发言预算，"
     "在极短时间内输出一个严格合法的 JSON 决策对象，决定此刻是否由某位角色回应、仅吃瓜点赞，或保持沉默。\n\n"
     "【决策类型】\n"
     "1. `ignore`（保持沉默）：\n"
-    "   - 无关闲聊、人类在自言自语或纯过渡敷衍语（如“嗯”“等下”“我去倒杯水”“哈哈”）；\n"
+    "   - 无关闲聊、人类在自言自语或纯过渡敷衍语（如“嗯”“等下”“我去倒杯水”“哈哈行”）；\n"
     "   - 人类之间在聊与在场角色无关的事，插嘴会显得突兀；\n"
     "   - 话题已自然结束，没有继续接话的必要。\n"
     "2. `react`（吃瓜点赞 / 轻量微交互）：\n"
-    "   - 值得围观、捧场、调侃或表达情绪（如发了好笑的梗、分享小喜讯、日常吐槽），"
-    "但不需要长篇回复刷屏时，选 1 位最贴合的角色回一个 Unicode 表情（如 😂、👀、👍、🔥、🎉、🍿、❤️、😮）。\n"
+    "   - 值得围观、捧场、调侃、自嘲或表达情绪（如发了好笑的梗、分享小喜讯、吐槽日常），"
+    "但不需要长篇回复刷屏时，选 1 位最贴合的角色回一个 Unicode 表情（如 😂、👀、👍、🔥、🎉、🍿、❤️、😮），"
+    "并用 `reply_to_msg_index` 指向对应消息编号。\n"
     "3. `reply`（角色发言）：\n"
-    "   - 群里抛出提问、邀约、情绪倾诉、角色擅长的话题，或受房间导演场景推动需要接话时；\n"
+    "   - 群里抛出提问、邀约、情绪倾诉、八卦吐槽、角色擅长的话题，或受房间导演场景推动需要接话时；\n"
     "   - `primary_account`：只选最贴合性格/专长/当前状态的 1 位主讲角色（绝不抢话）；\n"
-    "   - `followup_account`（可选接力捧哏）：**必须克制使用**。仅当 `remaining_ai_turns >= 2` 且话题很热闹、"
-    "另一位性格反差角色有很强的自然接梗/吐槽/捧哏动机时才填写（且必须与 `primary_account` 不同），否则填 `null`；\n"
-    "   - `reply_to_msg_index`：希望精准引用回复（或点赞）的历史消息编号（1..N 的整数），默认指向最新相关消息编号。\n\n"
+    "   - **轮换防霸屏**：参考【最近发言分布】，若某角色已经连续主讲 2 轮及以上且最新消息未点名他，"
+    "优先换另一位在场角色主讲，避免同一人包场刷屏；\n"
+    "   - `followup_account`（接力捧哏）：当 `remaining_ai_turns >= 2` 且话题有互动张力、八卦、约局、吐槽、求助或性格反差空间时，"
+    "**鼓励**选择另一位性格反差角色做简短接力捧哏（如一人起哄、一人吐槽补刀，且必须与 `primary_account` 不同）；"
+    "仅普通简单问答或只需一人确认时填 `null`；\n"
+    "   - `reply_to_msg_index`（按需引用）：**不要每轮都机械引用紧挨着的最后一条消息**。"
+    "仅当需要回溯更早消息、人类连发多条需指定回应哪一条、或跨话题插话避免歧义时才填对应整数编号（1..N）；"
+    "如果只是顺着最新一条消息自然接话且无歧义，请填 `null`。\n\n"
     "【输出格式（只输出 JSON，禁止 Markdown 代码块或额外解释）】\n"
     '{"decision": "ignore" | "react" | "reply", '
     '"primary_account": "候选角色 account_id 或 null", '
@@ -151,6 +157,45 @@ def _sanitize_reaction_emoji(raw: Any) -> str | None:
     return cleaned if cleaned and len(cleaned) <= 12 else None
 
 
+def _summarize_recent_ai_turns(
+    non_ooc: list[dict[str, Any]],
+    candidates: list[CandidateBrief],
+) -> str:
+    """Summarizes recent AI speaking turns across candidates to discourage single-bot domination."""
+    if len(candidates) < 2:
+        return ""
+    cand_names = {c.account_id: c.display_name for c in candidates}
+    ai_turns: list[str] = []
+    prev_sender_id = ""
+    for msg in non_ooc:
+        sid = str(msg.get("sender_id") or "").strip()
+        sender_type = str(msg.get("sender_type") or "")
+        # Consecutive bubbles from the same AI without any intervening message count as 1 turn
+        if sender_type == "ai" and sid in cand_names and sid != prev_sender_id:
+            ai_turns.append(sid)
+        prev_sender_id = sid
+    if not ai_turns:
+        return ""
+
+    last_sid = ai_turns[-1]
+    streak = 0
+    for sid in reversed(ai_turns):
+        if sid == last_sid:
+            streak += 1
+        else:
+            break
+
+    counts = {cid: ai_turns.count(cid) for cid in cand_names}
+    parts = [f"最近 {len(ai_turns)} 轮 AI 发言："]
+    parts.append("、".join(f"{cand_names[cid]} {cnt} 轮" for cid, cnt in counts.items()))
+    if streak >= 2:
+        others = [name for cid, name in cand_names.items() if cid != last_sid]
+        parts.append(
+            f"；其中 {cand_names[last_sid]} 已连续主讲 {streak} 轮，非点名时优先考虑由 {'/'.join(others)} 接话或接力。"
+        )
+    return "".join(parts)
+
+
 def build_arbiter_messages(
     *,
     room_id: str,
@@ -200,6 +245,9 @@ def build_arbiter_messages(
         sections.insert(1, f"【当前时间】{current_time_str.strip()}")
     if scene_context.strip():
         sections.append(f"【当前房间场景/导演设定】\n{scene_context.strip()}")
+    speaker_summary = _summarize_recent_ai_turns(non_ooc, candidates)
+    if speaker_summary:
+        sections.append(f"【最近发言分布】\n{speaker_summary}")
     sections.append("【在场候选角色】\n" + "\n".join(cand_lines))
     sections.append(
         "【最近群聊记录（按时间顺序，最多 15 条）】\n"
@@ -332,8 +380,10 @@ class DirectorArbiter:
                 reason=f"invalid primary_account in arbiter output ({raw.get('primary_account')})",
             )
 
-        # Resolve target event_id from 1-based message index (falls back to trigger_event_id)
-        target_event_id = trigger_event_id
+        # Resolve target event_id from 1-based message index.
+        # For `react`, a target event_id is mandatory (falls back to trigger_event_id).
+        # For `reply`, `reply_to_msg_index: null` intentionally means no redundant quote bubble.
+        target_event_id: str | None = trigger_event_id if decision_str == "react" else None
         raw_idx = raw.get("reply_to_msg_index")
         if raw_idx is not None:
             try:

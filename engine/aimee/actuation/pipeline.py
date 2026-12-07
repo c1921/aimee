@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 
 from aimee.ipc_client import GatewayIpcClient
 from aimee.protocol import RoomReadCmd, RoomSendTextCmd, RoomTypingCmd
 
+_BUBBLE_SPLIT_RE = re.compile(r"\|\||\r?\n+")
+
 
 def split_bubbles(raw_text: str, max_bubbles: int = 4) -> list[str]:
-    """Splits LLM output separated by `||` into 1-4 natural short chat bubbles without losing text."""
-    parts = [p.strip() for p in raw_text.split("||") if p.strip()]
+    """Splits LLM output separated by `||` or newlines into natural short chat bubbles without losing text."""
+    parts = [p.strip() for p in _BUBBLE_SPLIT_RE.split(raw_text) if p.strip()]
     if not parts:
         return []
     if len(parts) <= max_bubbles:
@@ -62,9 +65,12 @@ class ActuationPipeline:
         raw_reply: str,
         reply_to_event_id: str | None = None,
         read_delay_range: tuple[float, float] | None = None,
+        skip_read_receipt: bool = False,
+        max_bubbles: int | None = None,
     ) -> list[tuple[str, str]]:
         """Executes humanized delivery and returns a list of `(event_id, bubble_text)` pairs."""
-        bubbles = split_bubbles(raw_reply, max_bubbles=self.max_bubbles)
+        effective_max_bubbles = self.max_bubbles if max_bubbles is None else max(1, max_bubbles)
+        bubbles = split_bubbles(raw_reply, max_bubbles=effective_max_bubbles)
         if not bubbles:
             return []
 
@@ -72,12 +78,13 @@ class ActuationPipeline:
             self.read_delay_range if read_delay_range is None else read_delay_range
         )
         async with self._get_room_lock(room_id):
-            read_delay = random.uniform(*effective_read_range)
-            if read_delay > 0:
-                await asyncio.sleep(read_delay)
-            await self.ipc.send_command(
-                RoomReadCmd(account_id=account_id, room_id=room_id, event_id=trigger_event_id)
-            )
+            if not skip_read_receipt:
+                read_delay = random.uniform(*effective_read_range)
+                if read_delay > 0:
+                    await asyncio.sleep(read_delay)
+                await self.ipc.send_command(
+                    RoomReadCmd(account_id=account_id, room_id=room_id, event_id=trigger_event_id)
+                )
 
             sent_bubbles: list[tuple[str, str]] = []
             try:
