@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Any
 
 import aiosqlite
@@ -10,6 +11,13 @@ from pydantic import BaseModel, ValidationError, field_validator
 
 from aimee.llm.client import OpenAICompatibleLLMClient
 from aimee.memory.db import Database
+from aimee.memory.embeddings import Embedder
+from aimee.memory.summarizer import (
+    _is_duplicate_promise,
+    get_zoneinfo,
+    make_promise_dedup_key,
+    parse_due_at_ms,
+)
 from aimee.persona.loader import LoadedCharacter
 
 logger = logging.getLogger(__name__)
@@ -34,10 +42,14 @@ _REFLECTION_SYSTEM_PROMPT = (
     "4. mood 和 activity 用自然简短的中文短语表达（<=20字）；若无明显变化可设为 null。\n"
     "5. dynamic_tag 用 2~10 字概括当前关系氛围（如“拌嘴损友”“深夜聊得来的朋友”）；无变化设为 null。\n"
     "6. private_notes 用一句话记录角色此刻对发言者最真实的内心印象或小记（<=60字）；无更新设为 null。\n"
+    "7. new_promise：仅当本轮对话刚刚达成了带明确时间点的约定/提醒（如「明晚8点吃关东煮」「10分钟后私信叫我」），"
+    "才输出对象 {\"content\": string, \"due_at_iso\": ISO-8601带时区时间字符串, \"importance\": 7~10}；没有明确约定则必须为 null。\n"
     "JSON 字段：\n"
     '{"mood": string|null, "location": string|null, "activity": string|null, '
     '"energy_delta": int, "affinity_delta": int, "trust_delta": int, '
-    '"dynamic_tag": string|null, "private_notes": string|null, "reason": string}'
+    '"dynamic_tag": string|null, "private_notes": string|null, '
+    '"new_promise": {"content": string, "due_at_iso": string|null, "importance": int}|null, '
+    '"reason": string}'
 )
 
 
@@ -70,6 +82,30 @@ def _coerce_int(value: Any) -> int:
         return 0
 
 
+class PromiseDraft(BaseModel):
+    content: str
+    due_at_iso: str | None = None
+    importance: int = 8
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _clean_content(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()[:140]
+
+    @field_validator("due_at_iso", mode="before")
+    @classmethod
+    def _clean_due(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        s = str(value).strip()
+        return None if not s or s.lower() in {"null", "none", "n/a"} else s
+
+    @field_validator("importance", mode="before")
+    @classmethod
+    def _clean_imp(cls, value: Any) -> int:
+        return _clamp(_coerce_int(value) or 8, 1, 10)
+
+
 class StateReflectionOutput(BaseModel):
     mood: str | None = None
     location: str | None = None
@@ -79,7 +115,17 @@ class StateReflectionOutput(BaseModel):
     trust_delta: int = 0
     dynamic_tag: str | None = None
     private_notes: str | None = None
+    new_promise: PromiseDraft | None = None
     reason: str = ""
+
+    @field_validator("new_promise", mode="before")
+    @classmethod
+    def _clean_promise(cls, value: Any) -> Any:
+        if value is None or value == "" or value == {}:
+            return None
+        if isinstance(value, dict) and not str(value.get("content") or "").strip():
+            return None
+        return value
 
     @field_validator("mood", "location", "activity", "dynamic_tag", mode="before")
     @classmethod
@@ -110,6 +156,7 @@ def build_reflection_messages(
     speaker_name: str,
     recent_messages: list[dict[str, Any]],
     reply_text: str,
+    current_iso_time: str = "",
 ) -> list[dict[str, str]]:
     rel_affinity = int(current_relationship["affinity"]) if current_relationship else 50
     rel_trust = int(current_relationship["trust"]) if current_relationship else 50
@@ -126,8 +173,10 @@ def build_reflection_messages(
         sender = str(msg.get("sender_name") or "对方").strip()
         excerpt_lines.append(f"{sender}: {content}")
 
+    time_line = f"【当前精确时间】{current_iso_time}\n" if current_iso_time else ""
     user_prompt = (
         f"【角色】{character.chat_name}\n"
+        f"{time_line}"
         f"【性格摘要】{character.personality or character.description[:120]}\n"
         f"【当前状态】mood={current_state['mood']} | location={current_state['location']} | "
         f"activity={current_state['activity']} | energy={current_state['energy']}/100\n"
@@ -152,11 +201,15 @@ class PersonaStateMachine:
         *,
         db: Database | None = None,
         llm: OpenAICompatibleLLMClient | None = None,
+        embedder: Embedder | None = None,
         state_model: str = "",
+        timezone: str = "Asia/Shanghai",
     ) -> None:
         self.db = db
         self.llm = llm
+        self.embedder = embedder
         self.state_model = state_model.strip()
+        self.timezone = timezone
         self._tasks: set[asyncio.Task[bool]] = set()
         self._account_locks: dict[str, asyncio.Lock] = {}
 
@@ -270,6 +323,9 @@ class PersonaStateMachine:
             )
             expected_rel_ts = int(current_rel["updated_at"]) if current_rel else 0
 
+            tz = get_zoneinfo(self.timezone)
+            current_iso_time = datetime.now(tz).isoformat(timespec="seconds")
+
             messages = build_reflection_messages(
                 character=character,
                 current_state=current_state,
@@ -277,6 +333,7 @@ class PersonaStateMachine:
                 speaker_name=speaker_name or "对方",
                 recent_messages=recent_messages,
                 reply_text=reply_text,
+                current_iso_time=current_iso_time,
             )
 
             try:
@@ -366,7 +423,53 @@ class PersonaStateMachine:
                         updated_rel["dynamic_tag"],
                     )
 
-            return state_updated or rel_updated
+            promise_saved = False
+            if parsed.new_promise is not None and parsed.new_promise.content:
+                due_ms = parse_due_at_ms(parsed.new_promise.due_at_iso, self.timezone)
+                target_uid = speaker_id if track_rel else ""
+                existing_proms = await self.db.list_memories(
+                    character.account_id,
+                    mem_type="promise",
+                    limit=20,
+                )
+                if not _is_duplicate_promise(
+                    existing_promises=existing_proms,
+                    content=parsed.new_promise.content,
+                    due_at_ms=due_ms,
+                    target_user_id=target_uid,
+                ):
+                    vec = (
+                        await self.embedder.embed_text(parsed.new_promise.content)
+                        if self.embedder is not None
+                        else None
+                    )
+                    dedup_key = make_promise_dedup_key(
+                        parsed.new_promise.content,
+                        due_ms,
+                        target_uid,
+                    )
+                    await self.db.insert_memory(
+                        account_id=character.account_id,
+                        scope="shared",
+                        source_room_id=room_id,
+                        mem_type="promise",
+                        content=parsed.new_promise.content,
+                        importance=parsed.new_promise.importance,
+                        due_at=due_ms,
+                        target_user_id=target_uid,
+                        dedup_key=dedup_key,
+                        embedding=vec,
+                    )
+                    promise_saved = True
+                    logger.info(
+                        "captured fast-track promise account=%s room=%s due_at=%s content=%s",
+                        character.account_id,
+                        room_id,
+                        parsed.new_promise.due_at_iso,
+                        parsed.new_promise.content[:40],
+                    )
+
+            return state_updated or rel_updated or promise_saved
 
     async def drain(self, timeout: float = 5.0) -> None:
         """Waits for all currently scheduled background state updates to finish."""

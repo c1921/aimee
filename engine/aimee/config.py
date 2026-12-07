@@ -39,10 +39,25 @@ class Settings(BaseSettings):
     state_model: str = Field(default="", alias="AIMEE_STATE_MODEL")
     chat_model: str = Field(default="", alias="AIMEE_CHAT_MODEL")
     embedding_model: str = Field(default="", alias="AIMEE_EMBEDDING_MODEL")
+    embedding_base_url: str = Field(default="", alias="AIMEE_EMBEDDING_BASE_URL")
+    embedding_api_key: str = Field(default="", alias="AIMEE_EMBEDDING_API_KEY")
+    embedding_dim: int = Field(default=0, alias="AIMEE_EMBEDDING_DIM")
     tts_endpoint: str = Field(default="", alias="AIMEE_TTS_ENDPOINT")
 
     l1_history_limit: int = Field(default=60, alias="AIMEE_L1_HISTORY_LIMIT")
     l1_max_turns: int = Field(default=30, alias="AIMEE_L1_MAX_TURNS")
+
+    idle_summary_minutes: int = Field(default=30, alias="AIMEE_IDLE_SUMMARY_MINUTES")
+    memory_top_k: int = Field(default=5, alias="AIMEE_MEMORY_TOP_K")
+    lorebook_top_k: int = Field(default=5, alias="AIMEE_LOREBOOK_TOP_K")
+    lorebook_max_chars: int = Field(default=1200, alias="AIMEE_LOREBOOK_MAX_CHARS")
+
+    lifeloop_tick_seconds: int = Field(default=60, alias="AIMEE_LIFELOOP_TICK_SECONDS")
+    wake_gate_min_minutes: int = Field(default=15, alias="AIMEE_WAKE_GATE_MIN_MINUTES")
+    wake_gate_max_minutes: int = Field(default=30, alias="AIMEE_WAKE_GATE_MAX_MINUTES")
+    daily_proactive_limit: int = Field(default=3, alias="AIMEE_DAILY_PROACTIVE_LIMIT")
+    proactive_min_idle_minutes: int = Field(default=60, alias="AIMEE_PROACTIVE_MIN_IDLE_MINUTES")
+    schedule_protect_minutes: int = Field(default=30, alias="AIMEE_SCHEDULE_PROTECT_MINUTES")
 
     group_debounce_ms: int = Field(default=2200, alias="AIMEE_GROUP_DEBOUNCE_MS")
     group_followup_gap_s: float = Field(default=1.5, alias="AIMEE_GROUP_FOLLOWUP_GAP_S")
@@ -71,6 +86,14 @@ class Settings(BaseSettings):
     @property
     def effective_state_model(self) -> str:
         return self.state_model.strip() or self.arbiter_model.strip() or self.chat_model.strip()
+
+    @property
+    def effective_embedding_base_url(self) -> str:
+        return self.embedding_base_url.strip() or self.llm_base_url.strip()
+
+    @property
+    def effective_embedding_api_key(self) -> str:
+        return self.embedding_api_key.strip() or self.llm_api_key.strip()
 
     @property
     def parsed_user_display_names(self) -> dict[str, str]:

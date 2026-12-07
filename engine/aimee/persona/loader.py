@@ -86,6 +86,7 @@ class CharacterSchedule(BaseModel):
     pool_policy: str = "auto"
     bubble_cooldown_minutes: int = 180
     proactive_probability: float = 0.1
+    daily_proactive_limit: int | None = None
     slots: list[ScheduleSlot] = Field(default_factory=list)
 
 
@@ -96,6 +97,7 @@ class LorebookItem(BaseModel):
     content: str
     priority: int = 10
     enabled: bool = True
+    constant: bool = False
 
 
 class LoadedCharacter(BaseModel):
@@ -159,7 +161,8 @@ def _parse_character_book(book: Any, *, scope: str) -> list[LorebookItem]:
         elif isinstance(raw_keys, str):
             keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
 
-        if not keys:
+        constant = bool(entry.get("constant", False))
+        if not keys and not constant:
             continue
 
         title = (
@@ -184,6 +187,7 @@ def _parse_character_book(book: Any, *, scope: str) -> list[LorebookItem]:
                 content=content,
                 priority=priority,
                 enabled=enabled,
+                constant=constant,
             )
         )
     return parsed
