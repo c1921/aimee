@@ -359,17 +359,30 @@ class OpenAICompatibleLLMClient:
         *,
         model: str | None = None,
         temperature: float = 0.25,
-        max_tokens: int = 320,
+        max_tokens: int = 800,
     ) -> dict[str, Any]:
         target_model = (model or "").strip() or self.model
         if not self.is_configured_for(target_model):
             raise RuntimeError("LLM is not configured for JSON completion")
 
-        raw = await self._post_completion(
-            messages=messages,
-            model=target_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=True,
-        )
-        return _extract_json_object(raw)
+        last_err: ValueError | None = None
+        for attempt in range(2):
+            raw = await self._post_completion(
+                messages=messages,
+                model=target_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=True,
+            )
+            try:
+                return _extract_json_object(raw)
+            except ValueError as exc:
+                last_err = exc
+                logger.warning(
+                    "llm JSON parse failed on attempt %d for model=%s: %s",
+                    attempt + 1,
+                    target_model,
+                    exc,
+                )
+        assert last_err is not None
+        raise last_err

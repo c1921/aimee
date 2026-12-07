@@ -284,7 +284,7 @@ class PersonaStateMachine:
                     messages,
                     model=self.state_model or None,
                     temperature=0.25,
-                    max_tokens=300,
+                    max_tokens=800,
                 )
             except (RuntimeError, httpx.HTTPError, ValueError, KeyError) as exc:
                 logger.warning(
