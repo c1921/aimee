@@ -301,32 +301,56 @@ impl MatrixClientHandle {
                             return;
                         }
 
-                        let (msg_type, body) = match &ev.content.msgtype {
-                            MessageType::Text(t) => ("text".to_string(), t.body.clone()),
-                            MessageType::Notice(n) => ("notice".to_string(), n.body.clone()),
-                            MessageType::Emote(e) => ("emote".to_string(), e.body.clone()),
-                            MessageType::Image(i) => ("image".to_string(), i.body.clone()),
-                            MessageType::Audio(a) => ("audio".to_string(), a.body.clone()),
-                            MessageType::Video(v) => ("video".to_string(), v.body.clone()),
-                            MessageType::File(f) => ("file".to_string(), f.body.clone()),
-                            _ => ("other".to_string(), ev.content.body().to_string()),
+                        let (msg_type, body, formatted_body) = match &ev.content.msgtype {
+                            MessageType::Text(t) => (
+                                "text".to_string(),
+                                t.body.clone(),
+                                t.formatted.as_ref().map(|f| f.body.as_str()),
+                            ),
+                            MessageType::Notice(n) => (
+                                "notice".to_string(),
+                                n.body.clone(),
+                                n.formatted.as_ref().map(|f| f.body.as_str()),
+                            ),
+                            MessageType::Emote(e) => (
+                                "emote".to_string(),
+                                e.body.clone(),
+                                e.formatted.as_ref().map(|f| f.body.as_str()),
+                            ),
+                            MessageType::Image(i) => ("image".to_string(), i.body.clone(), None),
+                            MessageType::Audio(a) => ("audio".to_string(), a.body.clone(), None),
+                            MessageType::Video(v) => ("video".to_string(), v.body.clone(), None),
+                            MessageType::File(f) => ("file".to_string(), f.body.clone(), None),
+                            _ => ("other".to_string(), ev.content.body().to_string(), None),
                         };
 
                         let reply_to_event_id = match &ev.content.relates_to {
                             Some(Relation::Reply(reply)) => {
                                 Some(reply.in_reply_to.event_id.to_string())
                             }
+                            Some(Relation::Thread(thread)) => {
+                                thread.in_reply_to.as_ref().map(|r| r.event_id.to_string())
+                            }
                             _ => None,
                         };
 
-                        let mentions: Vec<String> = ev
+                        let mut mentions: Vec<String> = ev
                             .content
                             .mentions
                             .as_ref()
                             .map(|m| m.user_ids.iter().map(|u| u.to_string()).collect())
                             .unwrap_or_default();
+                        if let Some(html) = formatted_body {
+                            for parsed_mxid in extract_matrix_to_mentions(html) {
+                                if !mentions.contains(&parsed_mxid) {
+                                    mentions.push(parsed_mxid);
+                                }
+                            }
+                        }
 
-                        let is_direct = room.is_direct().await.unwrap_or(false);
+                        // A room with >2 active members is always a group chat even if stale `m.direct` is set.
+                        let is_direct = room.is_direct().await.unwrap_or(false)
+                            && room.active_members_count() <= 2;
                         let display_name = match room.get_member_no_sync(&ev.sender).await {
                             Ok(Some(member)) => member
                                 .display_name()
@@ -488,8 +512,20 @@ impl MatrixClientHandle {
 
             let mut content = RoomMessageEventContent::text_plain(text);
             if let Some(reply_id) = reply_to {
-                if let Ok(parsed_reply) = EventId::parse(reply_id) {
-                    content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(parsed_reply))));
+                match EventId::parse(reply_id) {
+                    Ok(parsed_reply) => {
+                        content.relates_to =
+                            Some(Relation::Reply(Reply::new(InReplyTo::new(parsed_reply))));
+                    }
+                    Err(err) => {
+                        warn!(
+                            account_id = %self.account_id,
+                            room_id = %room_id,
+                            reply_to = %reply_id,
+                            error = %err,
+                            "ignoring malformed reply_to event_id"
+                        );
+                    }
                 }
             }
 
@@ -527,6 +563,11 @@ impl MatrixClientHandle {
         event_id: &str,
         emoji: &str,
     ) -> Result<String> {
+        let trimmed_emoji = emoji.trim();
+        if trimmed_emoji.is_empty() {
+            anyhow::bail!("reaction emoji cannot be empty");
+        }
+
         #[cfg(feature = "matrix")]
         {
             use matrix_sdk::ruma::events::reaction::ReactionEventContent;
@@ -542,14 +583,17 @@ impl MatrixClientHandle {
                 .get_room(&parsed_room)
                 .ok_or_else(|| anyhow::anyhow!("room {room_id} not found for {}", self.account_id))?;
 
-            let content = ReactionEventContent::new(Annotation::new(parsed_event, emoji.to_string()));
+            let content = ReactionEventContent::new(Annotation::new(
+                parsed_event,
+                trimmed_emoji.to_string(),
+            ));
             let resp = room.send(content).await?;
             let sent_event_id = resp.response.event_id.to_string();
             info!(
                 account_id = %self.account_id,
                 room_id = %room_id,
                 target_event_id = %event_id,
-                emoji = %emoji,
+                emoji = %trimmed_emoji,
                 event_id = %sent_event_id,
                 "matrix send_reaction"
             );
@@ -563,7 +607,7 @@ impl MatrixClientHandle {
                 account_id = %self.account_id,
                 room_id = %room_id,
                 target_event_id = %event_id,
-                emoji = %emoji,
+                emoji = %trimmed_emoji,
                 event_id = %generated_event_id,
                 "matrix send_reaction (stub)"
             );
@@ -620,6 +664,73 @@ impl MatrixClientHandle {
     pub async fn set_presence(&self, status: &str) -> Result<()> {
         info!(account_id = %self.account_id, status = %status, "matrix presence");
         Ok(())
+    }
+}
+
+/// Extracts `@user:domain` MXIDs from `https://matrix.to/#/...` mention links in HTML formatted_body.
+pub fn extract_matrix_to_mentions(formatted_body: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let needle = "matrix.to/#/";
+    let mut rest = formatted_body;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '?' | '#')
+            })
+            .unwrap_or(after.len());
+        let raw_token = &after[..end];
+        let decoded = raw_token.replace("%40", "@").replace("%3A", ":").replace("%3a", ":");
+        if decoded.starts_with('@') {
+            if let Some((local, server)) = decoded.split_once(':') {
+                if local.len() > 1 && !server.is_empty() && !results.contains(&decoded) {
+                    results.push(decoded);
+                }
+            }
+        }
+        rest = &after[end..];
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_plain_and_encoded_matrix_to_mentions() {
+        let html = r#"<a href="https://matrix.to/#/@test-luna:matrix.example.com">Luna</a> 和 <a href="https://matrix.to/#/%40test-kai%3Amatrix.example.com">Kai</a> 再来一次 <a href="https://matrix.to/#/@test-luna:matrix.example.com">Luna</a>"#;
+        assert_eq!(
+            extract_matrix_to_mentions(html),
+            vec![
+                "@test-luna:matrix.example.com".to_string(),
+                "@test-kai:matrix.example.com".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_reaction_rejects_empty_emoji() {
+        let dir = std::env::temp_dir().join("aimee_matrix_client_test");
+        let handle = MatrixClientHandle::restore_or_init(
+            "@test-luna:matrix.example.com".into(),
+            "https://matrix.example.com".into(),
+            dir,
+            None,
+        )
+        .await
+        .expect("stub handle init");
+
+        let err = handle
+            .send_reaction("!room:matrix.example.com", "$evt1", "   ")
+            .await;
+        assert!(err.is_err());
+
+        let ok_id = handle
+            .send_reaction("!room:matrix.example.com", "$evt1", "😂")
+            .await
+            .expect("valid reaction should succeed");
+        assert!(ok_id.starts_with("$react_"));
     }
 }
 

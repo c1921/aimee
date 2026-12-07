@@ -188,10 +188,12 @@ impl GatewayState {
 }
 
 pub async fn health_handler(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
-    let hot = state.pool.hot_account_ids().await;
+    let mut hot = state.pool.hot_account_ids().await;
+    hot.sort();
     Json(serde_json::json!({
         "status": "ok",
         "hot_accounts": hot.len(),
+        "hot_account_ids": hot,
     }))
 }
 
@@ -408,4 +410,71 @@ where
         }
     };
     op(client).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::PoolPolicy;
+
+    #[tokio::test]
+    async fn dispatch_send_text_with_reply_and_send_reaction() {
+        let dir = std::env::temp_dir().join("aimee_ipc_dispatch_test");
+        let creds = dir.join("nonexistent_accounts.json");
+        let (tx, rx) = mpsc::channel(16);
+        let dedup = Arc::new(DedupAggregator::new(150, tx.clone()));
+        let pool = Arc::new(PoolManager::new(
+            4,
+            "https://matrix.example.com".into(),
+            dir.clone(),
+            creds,
+            Arc::clone(&dedup),
+        ));
+        let media = Arc::new(MediaBridge::new(dir));
+        pool.register_account("@test-luna:matrix.example.com".into(), PoolPolicy::Pinned)
+            .await;
+
+        let state = GatewayState::new("tok".into(), pool, dedup, media, tx, rx);
+
+        let reply_json = r#"{
+            "cmd_id": "cmd_reply_1",
+            "action": "room.send_text",
+            "account_id": "@test-luna:matrix.example.com",
+            "room_id": "!grp:matrix.example.com",
+            "text": "我也去！",
+            "reply_to": "$orig_evt_1"
+        }"#;
+        let reply_cmd: OutboundAction = serde_json::from_str(reply_json).expect("valid send_text");
+        let reply_ack = dispatch_command(&state, reply_cmd).await;
+        assert!(reply_ack.ok);
+        assert_eq!(reply_ack.cmd_id, "cmd_reply_1");
+        assert_eq!(reply_ack.action, "room.send_text");
+        assert!(reply_ack.event_id.is_some());
+
+        let react_json = r#"{
+            "cmd_id": "cmd_react_1",
+            "action": "room.send_reaction",
+            "account_id": "@test-luna:matrix.example.com",
+            "room_id": "!grp:matrix.example.com",
+            "event_id": "$orig_evt_1",
+            "emoji": "🍿"
+        }"#;
+        let react_cmd: OutboundAction = serde_json::from_str(react_json).expect("valid reaction");
+        let react_ack = dispatch_command(&state, react_cmd).await;
+        assert!(react_ack.ok);
+        assert_eq!(react_ack.cmd_id, "cmd_react_1");
+        assert_eq!(react_ack.action, "room.send_reaction");
+        assert!(react_ack.event_id.is_some());
+
+        let bad_react_cmd = OutboundAction::RoomSendReaction {
+            cmd_id: "cmd_react_bad".into(),
+            account_id: "@test-luna:matrix.example.com".into(),
+            room_id: "!grp:matrix.example.com".into(),
+            event_id: "$orig_evt_1".into(),
+            emoji: " ".into(),
+        };
+        let bad_ack = dispatch_command(&state, bad_react_cmd).await;
+        assert!(!bad_ack.ok);
+        assert!(bad_ack.error.is_some());
+    }
 }
