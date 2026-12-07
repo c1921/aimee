@@ -894,40 +894,116 @@ class AimeeEngine:
                 consecutive_turns = self.turn_guard.on_ai_turn(event.room_id, consecutive_turns)
                 await self.db.set_consecutive_ai_turns(event.room_id, consecutive_turns)
 
-                # Optional followup banter (接力捧哏) under hard TurnGuard limit
-                followup_id = decision.followup_account
-                if (
-                    followup_id
-                    and followup_id != primary_char.account_id
-                    and followup_id in self.characters
+                # Stage 2: Post-primary followup arbitration based on primary's actual speech
+                # (or explicit dual @mention shortcut) under hard TurnGuard limit
+                can_followup = (
+                    not event.is_direct
+                    and not self.paused
                     and self.turn_guard.can_ai_respond(
                         is_muted=bool(fresh_room["is_muted"]),
                         consecutive_ai_turns=consecutive_turns,
                     ).allowed
                     and self._room_human_seq.get(event.room_id, 0) == my_seq
+                )
+                if not can_followup:
+                    return
+
+                primary_last_event_id = sent_primary[-1][0]
+                followup_id: str | None = None
+                followup_reply_to: str | None = primary_last_event_id
+
+                if (
+                    decision.followup_account
+                    and decision.followup_account != primary_char.account_id
+                    and decision.followup_account in self.characters
                 ):
                     if self.settings.group_followup_gap_s > 0:
                         await asyncio.sleep(self.settings.group_followup_gap_s)
+                    if self.paused or self._room_human_seq.get(event.room_id, 0) != my_seq:
+                        logger.debug(
+                            "cancelled explicit followup %s due to human interruption or pause in room=%s",
+                            decision.followup_account,
+                            event.room_id,
+                        )
+                        return
+                    followup_id = decision.followup_account
+                else:
+                    remaining_candidates = [
+                        c for c in candidates if c.account_id != primary_char.account_id
+                    ]
+                    if not remaining_candidates:
+                        return
+
+                    post_raw = await self.db.get_recent_messages(event.room_id, limit=25)
+                    post_non_ooc = [m for m in post_raw if m.get("sender_type") != "ooc"][-15:]
+                    sanitized_post = self.identity_mapper.sanitize_messages(post_non_ooc)
+
+                    followup_decision = await self.arbiter.arbitrate_followup(
+                        room_id=event.room_id,
+                        primary_speaker_name=primary_char.chat_name,
+                        recent_messages=sanitized_post,
+                        candidates=remaining_candidates,
+                        default_target_event_id=primary_last_event_id,
+                        scene_context=ooc_directive,
+                        current_time_str=format_current_time_cn(self.settings.timezone),
+                    )
+                    logger.info(
+                        "arbiter_followup room=%s after=%s decision=%s target=%s emoji=%s reason=%s",
+                        event.room_id,
+                        primary_char.account_id,
+                        followup_decision.decision,
+                        followup_decision.primary_account,
+                        followup_decision.reaction_emoji,
+                        followup_decision.reason,
+                    )
 
                     if self.paused or self._room_human_seq.get(event.room_id, 0) != my_seq:
                         logger.debug(
-                            "cancelled followup %s due to human interruption or pause in room=%s",
-                            followup_id,
+                            "cancelled stage-2 followup in room=%s due to human interruption or pause",
                             event.room_id,
                         )
                         return
 
+                    if followup_decision.decision == "ignore":
+                        return
+
+                    if (
+                        followup_decision.decision == "react"
+                        and followup_decision.primary_account
+                        and followup_decision.reaction_emoji
+                    ):
+                        await self.ipc.send_command(
+                            RoomSendReactionCmd(
+                                account_id=followup_decision.primary_account,
+                                room_id=event.room_id,
+                                event_id=followup_decision.reply_to_event_id or primary_last_event_id,
+                                emoji=followup_decision.reaction_emoji,
+                            )
+                        )
+                        return
+
+                    if (
+                        followup_decision.decision == "reply"
+                        and followup_decision.primary_account
+                        and followup_decision.primary_account != primary_char.account_id
+                        and followup_decision.primary_account in self.characters
+                    ):
+                        followup_id = followup_decision.primary_account
+                        followup_reply_to = (
+                            followup_decision.reply_to_event_id or primary_last_event_id
+                        )
+
+                if followup_id:
                     followup_char = self.characters[followup_id]
-                    primary_last_event_id = sent_primary[-1][0]
                     primary_full_text = " ".join(text for _, text in sent_primary)
                     sent_followup = await self._execute_character_reply(
                         char=followup_char,
                         room=fresh_room,
                         room_id=event.room_id,
                         is_direct=False,
-                        trigger_event_id=primary_last_event_id,
+                        trigger_event_id=followup_reply_to or primary_last_event_id,
                         trigger_body=f"{effective_body}\n{primary_full_text}",
-                        reply_to_event_id=primary_last_event_id,
+                        reply_to_event_id=followup_reply_to,
                         speaker_id=event.sender.user_id,
                         speaker_name=sender_display_name,
                         present_members=present_members,

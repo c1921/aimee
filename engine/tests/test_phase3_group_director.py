@@ -14,6 +14,7 @@ from aimee.director.arbiter import (
     CandidateBrief,
     DirectorArbiter,
     build_arbiter_messages,
+    build_followup_arbiter_messages,
     detect_explicit_mentions,
 )
 from aimee.director.ooc import build_scene_context_patch, parse_ooc
@@ -309,7 +310,8 @@ async def test_arbiter_decisions_ignore_react_reply_followup_and_mentions() -> N
     )
     assert r_reply.decision == "reply"
     assert r_reply.primary_account == LUNA_ID
-    assert r_reply.followup_account == KAI_ID
+    # Stage 1 never pre-predicts followup from LLM; Stage 2 decides after primary actually speaks
+    assert r_reply.followup_account is None
     assert r_reply.reply_to_event_id == "$e2"
 
     r_bad = await arbiter.arbitrate(
@@ -322,6 +324,76 @@ async def test_arbiter_decisions_ignore_react_reply_followup_and_mentions() -> N
         trigger_body="测试",
     )
     assert r_bad.decision == "ignore"
+
+    # 4. Stage-2 followup arbitration based on primary's actual bubbles
+    post_primary_recent = [
+        *recent,
+        {"event_id": "$k1", "sender_id": KAI_ID, "sender_name": "Kai (Test)", "sender_type": "ai", "content": "七点半走起"},
+        {"event_id": "$k2", "sender_id": KAI_ID, "sender_name": "Kai (Test)", "sender_type": "ai", "content": "Luna围巾别忘了，晚上冷"},
+        {"event_id": "$k3", "sender_id": KAI_ID, "sender_name": "Kai (Test)", "sender_type": "ai", "content": "我先过去占座"},
+    ]
+    f_msgs, f_idx = build_followup_arbiter_messages(
+        room_id=GROUP_ROOM,
+        primary_speaker_name="Kai (Test)",
+        recent_messages=post_primary_recent,
+        candidates=[cands[0]],  # Only Luna remaining
+        scene_context="老街刚下过雨",
+    )
+    assert "【刚刚发言的主讲角色】Kai (Test)" in f_msgs[1]["content"]
+    assert "Luna围巾别忘了" in f_msgs[1]["content"]
+    assert "若主讲刚刚说的内容直接点名" in f_msgs[0]["content"]
+    assert f_idx[4] == "$k2"
+
+    llm_responses.extend(
+        [
+            {"decision": "ignore", "reason": "主讲已说完"},
+            {
+                "decision": "react",
+                "primary_account": LUNA_ID,
+                "reaction_emoji": "👍",
+                "reply_to_msg_index": 5,
+                "reason": "附和靠谱安排",
+            },
+            {
+                "decision": "reply",
+                "primary_account": "luna",
+                "reply_to_msg_index": 4,  # Specifically quotes bubble $k2 calling out Luna!
+                "reason": "Kai 刚点名提醒 Luna 戴围巾，适合 Luna 简短怼回去",
+            },
+        ]
+    )
+
+    f_ign = await arbiter.arbitrate_followup(
+        room_id=GROUP_ROOM,
+        primary_speaker_name="Kai (Test)",
+        recent_messages=post_primary_recent,
+        candidates=[cands[0]],
+        default_target_event_id="$k3",
+    )
+    assert f_ign.decision == "ignore"
+
+    f_react = await arbiter.arbitrate_followup(
+        room_id=GROUP_ROOM,
+        primary_speaker_name="Kai (Test)",
+        recent_messages=post_primary_recent,
+        candidates=[cands[0]],
+        default_target_event_id="$k3",
+    )
+    assert f_react.decision == "react"
+    assert f_react.primary_account == LUNA_ID
+    assert f_react.reaction_emoji == "👍"
+    assert f_react.reply_to_event_id == "$k3"
+
+    f_reply = await arbiter.arbitrate_followup(
+        room_id=GROUP_ROOM,
+        primary_speaker_name="Kai (Test)",
+        recent_messages=post_primary_recent,
+        candidates=[cands[0]],
+        default_target_event_id="$k3",
+    )
+    assert f_reply.decision == "reply"
+    assert f_reply.primary_account == LUNA_ID
+    assert f_reply.reply_to_event_id == "$k2"
 
 
 @pytest.mark.asyncio
@@ -345,7 +417,9 @@ async def test_group_chat_end_to_end_ignore_react_mention_relay_and_turn_guard(
         engine.state_machine.llm = None
 
         arbiter_queue: list[dict[str, Any]] = [
+            # $g1 Stage 1 -> ignore
             {"decision": "ignore", "reason": "无关闲聊"},
+            # $g2 Stage 1 -> react
             {
                 "decision": "react",
                 "primary_account": KAI_ID,
@@ -353,12 +427,27 @@ async def test_group_chat_end_to_end_ignore_react_mention_relay_and_turn_guard(
                 "reply_to_msg_index": 2,
                 "reason": "吃瓜围观",
             },
+            # $g3 (@luna explicit mention skips Stage 1) -> Stage 2 ignores after Luna speaks
+            {"decision": "ignore", "reason": "Luna 单人回应即可"},
+            # $g4 Stage 1 -> Luna primary
             {
                 "decision": "reply",
                 "primary_account": LUNA_ID,
-                "followup_account": KAI_ID,
                 "reply_to_msg_index": 6,
-                "reason": "夜宵话题双角色接力",
+                "reason": "夜宵话题由 Luna 主讲",
+            },
+            # $g4 Stage 2 (after Luna's actual bubbles) -> Kai follows up quoting Luna's last bubble
+            {
+                "decision": "reply",
+                "primary_account": KAI_ID,
+                "reason": "顺着 Luna 的提议接力占桌",
+            },
+            # $g5 (@kai explicit mention skips Stage 1) -> Stage 2 Luna reacts 👍 to Kai's bubble
+            {
+                "decision": "react",
+                "primary_account": LUNA_ID,
+                "reaction_emoji": "👍",
+                "reason": "给 Kai 的安排点个赞",
             },
         ]
 
@@ -435,12 +524,17 @@ async def test_group_chat_end_to_end_ignore_react_mention_relay_and_turn_guard(
         )
         assert fake_ipc.sent == []
 
-        # 6. Human message resets consecutive_ai_turns -> 0 and unlocks
+        # 6. Human message resets consecutive_ai_turns -> 0 and unlocks (+ Stage 2 AI-to-AI react)
         await engine.on_room_message(
             _make_group_event("$g5", "@kai 那九点老地方见！", mentions=[KAI_ID], timestamp_ms=1_900_000_006_000)
         )
         text_cmds = [c for c in fake_ipc.sent if isinstance(c, RoomSendTextCmd)]
         assert len(text_cmds) == 1 and text_cmds[0].account_id == KAI_ID
+        followup_reacts = [c for c in fake_ipc.sent if isinstance(c, RoomSendReactionCmd)]
+        assert len(followup_reacts) == 1
+        assert followup_reacts[0].account_id == LUNA_ID
+        assert followup_reacts[0].emoji == "👍"
+        assert followup_reacts[0].event_id == "$ai_sent_6"
         room_unlocked = await engine.db.get_room(GROUP_ROOM)
         assert room_unlocked is not None and room_unlocked["consecutive_ai_turns"] == 1
     finally:
@@ -480,7 +574,12 @@ async def test_multi_account_ai_echo_storm_suppressed(tmp_path: Path) -> None:
             _ = kwargs
             return "第一条气泡||第二条气泡"
 
+        async def _mock_followup_ignore(**kwargs: Any) -> ArbiterResult:
+            _ = kwargs
+            return ArbiterResult(decision="ignore", reason="no followup")
+
         engine.arbiter.arbitrate = _counting_arbitrate  # type: ignore[method-assign]
+        engine.arbiter.arbitrate_followup = _mock_followup_ignore  # type: ignore[method-assign]
         engine.llm.generate_reply = _mock_reply  # type: ignore[method-assign]
 
         await engine.on_room_message(_make_group_event("$h1", "大家晚上好", timestamp_ms=2001))
@@ -544,7 +643,12 @@ async def test_high_frequency_human_burst_coalesces_and_preserves_mention(tmp_pa
             _ = kwargs
             return "收到啦别刷屏"
 
+        async def _mock_followup_ignore(**kwargs: Any) -> ArbiterResult:
+            _ = kwargs
+            return ArbiterResult(decision="ignore", reason="no followup")
+
         engine.arbiter.arbitrate = _spy_arbitrate  # type: ignore[method-assign]
+        engine.arbiter.arbitrate_followup = _mock_followup_ignore  # type: ignore[method-assign]
         engine.llm.generate_reply = _mock_reply  # type: ignore[method-assign]
 
         # Fire 4 rapid human messages concurrently (mention in #2, plain text in #3 and #4)
@@ -639,16 +743,19 @@ async def test_ooc_plot_twist_updates_scene_without_polluting_perspective(tmp_pa
         )
         engine.state_machine.llm = None
 
-        captured_arbiter_inputs: list[dict[str, Any]] = []
+        captured_stage1_inputs: list[dict[str, Any]] = []
+        captured_stage2_inputs: list[dict[str, Any]] = []
         captured_prompts: list[list[dict[str, str]]] = []
 
         async def _mock_complete_json(messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
             _ = kwargs
-            captured_arbiter_inputs.append({"user": messages[1]["content"]})
+            if "接力判定" in messages[1]["content"]:
+                captured_stage2_inputs.append({"user": messages[1]["content"]})
+                return {"decision": "ignore", "reason": "单人回复即可"}
+            captured_stage1_inputs.append({"user": messages[1]["content"]})
             return {
                 "decision": "reply",
                 "primary_account": LUNA_ID,
-                "followup_account": None,
                 "reason": "停电剧情触发",
             }
 
@@ -677,11 +784,14 @@ async def test_ooc_plot_twist_updates_scene_without_polluting_perspective(tmp_pa
         fake_ipc.sent.clear()
         await engine.on_room_message(_make_group_event("$ic1", "大家那边也黑了吗？", timestamp_ms=5002))
 
-        assert len(captured_arbiter_inputs) == 1
-        assert "【当前房间场景/导演设定】" in captured_arbiter_inputs[0]["user"]
-        assert "老街整条街停电了" in captured_arbiter_inputs[0]["user"]
-        # Ensure OOC row never appeared as a numbered chat line
-        assert "[1] 阿明: 外面突然下起大暴雨" not in captured_arbiter_inputs[0]["user"]
+        assert len(captured_stage1_inputs) == 1
+        assert "【当前房间场景/导演设定】" in captured_stage1_inputs[0]["user"]
+        assert "老街整条街停电了" in captured_stage1_inputs[0]["user"]
+        # Ensure OOC row never appeared as a numbered chat line in either Stage 1 or Stage 2
+        assert "[1] 阿明: 外面突然下起大暴雨" not in captured_stage1_inputs[0]["user"]
+        assert len(captured_stage2_inputs) == 1
+        assert "卧槽怎么突然黑了" in captured_stage2_inputs[0]["user"]
+        assert "[1] 阿明: 外面突然下起大暴雨" not in captured_stage2_inputs[0]["user"]
 
         assert len(captured_prompts) == 1
         sys_msg = captured_prompts[0][0]["content"]
@@ -858,7 +968,7 @@ async def test_arbiter_speaker_fairness_and_optional_quote() -> None:
     )
     assert res_no_quote.decision == "reply"
     assert res_no_quote.primary_account == LUNA_ID
-    assert res_no_quote.followup_account == KAI_ID
+    assert res_no_quote.followup_account is None
     assert res_no_quote.reply_to_event_id is None
 
     res_earlier_quote = await arbiter.arbitrate(
@@ -884,3 +994,62 @@ async def test_arbiter_speaker_fairness_and_optional_quote() -> None:
     )
     assert res_react_fallback.decision == "react"
     assert res_react_fallback.reply_to_event_id == "$h3"
+
+
+@pytest.mark.asyncio
+async def test_human_interruption_during_stage2_followup_arbitration_cancels_followup(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    engine = AimeeEngine(settings)
+    await engine.startup()
+    try:
+        fake_ipc = _FakeIpc()
+        engine.ipc = fake_ipc  # type: ignore[assignment]
+        engine.actuation = ActuationPipeline(
+            fake_ipc,  # type: ignore[arg-type]
+            read_delay_range=(0.0, 0.0),
+            ms_per_char=0,
+            min_typing_ms=0,
+            bubble_gap_range=(0.0, 0.0),
+        )
+        engine.state_machine.llm = None
+
+        stage1_decisions = [
+            ArbiterResult(decision="reply", primary_account=LUNA_ID, reason="primary"),
+            ArbiterResult(decision="ignore", reason="interrupt ack"),
+        ]
+
+        async def _mock_stage1(**kwargs: Any) -> ArbiterResult:
+            _ = kwargs
+            return stage1_decisions.pop(0)
+
+        async def _slow_stage2(**kwargs: Any) -> ArbiterResult:
+            _ = kwargs
+            await asyncio.sleep(0.08)
+            return ArbiterResult(
+                decision="reply",
+                primary_account=KAI_ID,
+                reply_to_event_id="$ai_sent_1",
+                reason="would follow up if uninterrupted",
+            )
+
+        async def _mock_reply(**kwargs: Any) -> str:
+            return f"reply from {kwargs['character'].chat_name}"
+
+        engine.arbiter.arbitrate = _mock_stage1  # type: ignore[method-assign]
+        engine.arbiter.arbitrate_followup = _slow_stage2  # type: ignore[method-assign]
+        engine.llm.generate_reply = _mock_reply  # type: ignore[method-assign]
+
+        first_task = asyncio.create_task(
+            engine.on_room_message(_make_group_event("$s2_h1", "今晚去哪", timestamp_ms=6001))
+        )
+        await asyncio.sleep(0.02)
+        await engine.on_room_message(_make_group_event("$s2_h2", "先别说了等我五分钟", timestamp_ms=6002))
+        await first_task
+
+        sent_texts = [c for c in fake_ipc.sent if isinstance(c, RoomSendTextCmd)]
+        assert len(sent_texts) == 1
+        assert sent_texts[0].account_id == LUNA_ID
+    finally:
+        await engine.shutdown()
