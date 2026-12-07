@@ -4,13 +4,44 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
 from aimee.persona.loader import LoadedCharacter, expand_card_macros
 
 logger = logging.getLogger(__name__)
+
+_WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def format_current_time_cn(timezone_name: str = "Asia/Shanghai", now: datetime | None = None) -> str:
+    """Formats current local wall-clock time in concise Chinese for RP time anchoring."""
+    tz: Any
+    try:
+        tz = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = timezone(timedelta(hours=8))
+
+    dt = now.astimezone(tz) if now is not None else datetime.now(tz)
+    hour = dt.hour
+    if hour < 6:
+        period = "凌晨"
+    elif hour < 9:
+        period = "早上"
+    elif hour < 12:
+        period = "上午"
+    elif hour < 14:
+        period = "中午"
+    elif hour < 18:
+        period = "下午"
+    elif hour < 20:
+        period = "傍晚"
+    else:
+        period = "晚上"
+    return f"{dt.strftime('%Y-%m-%d')} {_WEEKDAY_CN[dt.weekday()]} {dt.strftime('%H:%M')}（{period}）"
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
@@ -139,6 +170,7 @@ def build_chat_messages(
     is_direct: bool = True,
     present_members: list[str] | None = None,
     is_followup: bool = False,
+    current_time_str: str = "",
 ) -> list[dict[str, str]]:
     """Builds OpenAI-compatible chat messages from character card, dynamic state, relationship, lore, and L1 history."""
     char_name = character.chat_name
@@ -169,6 +201,10 @@ def build_chat_messages(
         else character.default_activity
     )
     energy = int(state.get("energy", character.default_energy)) if state else character.default_energy
+    if current_time_str.strip():
+        persona_parts.append(
+            f"【当前时间】{current_time_str.strip()}（对话时请自然贴合此时段，不要把白天说成深夜或反之。）"
+        )
     persona_parts.append(
         f"【此刻状态】心情：{mood}；地点：{location}；正在做：{activity}；精力：{energy}/100。"
     )
@@ -365,6 +401,7 @@ class OpenAICompatibleLLMClient:
         is_direct: bool = True,
         present_members: list[str] | None = None,
         is_followup: bool = False,
+        current_time_str: str = "",
     ) -> str:
         if not self.is_configured:
             raise RuntimeError(
@@ -383,6 +420,7 @@ class OpenAICompatibleLLMClient:
             is_direct=is_direct,
             present_members=present_members,
             is_followup=is_followup,
+            current_time_str=current_time_str,
         )
         return await self._post_completion(
             messages=messages,
@@ -417,11 +455,13 @@ class OpenAICompatibleLLMClient:
                 return _extract_json_object(raw)
             except ValueError as exc:
                 last_err = exc
+                preview = raw[:120].replace("\n", " ")
                 logger.warning(
-                    "llm JSON parse failed on attempt %d for model=%s: %s",
+                    "llm JSON parse failed on attempt %d for model=%s: %s (raw_preview=%r)",
                     attempt + 1,
                     target_model,
                     exc,
+                    preview,
                 )
         assert last_err is not None
         raise last_err

@@ -19,7 +19,7 @@ from aimee.director.ooc import build_scene_context_patch, parse_ooc
 from aimee.director.turn_guard import TurnGuard
 from aimee.ipc_client import GatewayIpcClient
 from aimee.life_loop.wake_gate import WakeGateLoop
-from aimee.llm.client import OpenAICompatibleLLMClient
+from aimee.llm.client import OpenAICompatibleLLMClient, format_current_time_cn
 from aimee.logging_setup import configure_logging
 from aimee.memory.db import Database
 from aimee.memory.lorebook import match_lorebook_entries
@@ -71,6 +71,7 @@ class AimeeEngine:
         self.arbiter = DirectorArbiter(
             llm=self.llm,
             arbiter_model=settings.effective_arbiter_model,
+            max_tokens=settings.arbiter_max_tokens,
         )
         self.state_machine = PersonaStateMachine(
             db=self.db,
@@ -505,6 +506,7 @@ class AimeeEngine:
             str(scene_ctx.get("ooc_directive") or "")
         )
 
+        current_time_str = format_current_time_cn(self.settings.timezone)
         try:
             raw_reply = await self.llm.generate_reply(
                 character=char,
@@ -518,6 +520,7 @@ class AimeeEngine:
                 is_direct=is_direct,
                 present_members=None if is_direct else present_members,
                 is_followup=is_followup,
+                current_time_str=current_time_str,
             )
         except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             logger.error("LLM reply generation failed for %s: %s", char.account_id, exc)
@@ -525,6 +528,8 @@ class AimeeEngine:
 
         active_key = (room_id, char.account_id)
         self._active_ai_senders.add(active_key)
+        base_lo, base_hi = self.actuation.read_delay_range
+        group_read_range = None if is_direct else (min(0.5, base_lo), min(1.5, base_hi))
         try:
             sent_bubbles = await self.actuation.send_humanized_reply(
                 account_id=char.account_id,
@@ -532,6 +537,7 @@ class AimeeEngine:
                 trigger_event_id=trigger_event_id,
                 raw_reply=raw_reply,
                 reply_to_event_id=reply_to_event_id,
+                read_delay_range=group_read_range,
             )
             for sent_event_id, _ in sent_bubbles:
                 self._remember_own_event(sent_event_id)
@@ -791,6 +797,7 @@ class AimeeEngine:
                 trigger_body=effective_body,
                 scene_context=ooc_directive,
                 remaining_ai_turns=remaining_turns,
+                current_time_str=format_current_time_cn(self.settings.timezone),
             )
             logger.info(
                 "arbiter room=%s decision=%s primary=%s followup=%s emoji=%s reason=%s",

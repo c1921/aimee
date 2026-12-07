@@ -44,9 +44,11 @@ class Settings(BaseSettings):
     l1_history_limit: int = Field(default=60, alias="AIMEE_L1_HISTORY_LIMIT")
     l1_max_turns: int = Field(default=30, alias="AIMEE_L1_MAX_TURNS")
 
-    group_debounce_ms: int = Field(default=600, alias="AIMEE_GROUP_DEBOUNCE_MS")
+    group_debounce_ms: int = Field(default=2200, alias="AIMEE_GROUP_DEBOUNCE_MS")
     group_followup_gap_s: float = Field(default=1.5, alias="AIMEE_GROUP_FOLLOWUP_GAP_S")
     max_consecutive_ai_turns: int = Field(default=2, alias="AIMEE_MAX_AI_TURNS")
+    arbiter_max_tokens: int = Field(default=800, alias="AIMEE_ARBITER_MAX_TOKENS")
+    timezone: str = Field(default="Asia/Shanghai", alias="AIMEE_TIMEZONE")
 
     log_level: str = Field(default="INFO", alias="AIMEE_LOG_LEVEL")
 

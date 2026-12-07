@@ -18,7 +18,7 @@ from aimee.director.arbiter import (
 )
 from aimee.director.ooc import build_scene_context_patch, parse_ooc
 from aimee.director.turn_guard import TurnGuard
-from aimee.llm.client import OpenAICompatibleLLMClient, build_chat_messages
+from aimee.llm.client import OpenAICompatibleLLMClient, build_chat_messages, format_current_time_cn
 from aimee.main import AimeeEngine
 from aimee.persona.loader import PersonaLoader
 from aimee.protocol import (
@@ -739,12 +739,17 @@ def test_group_chat_prompt_includes_members_quote_context_and_followup_cue() -> 
         is_direct=False,
         present_members=["阿明", "Luna (Test)", "Kai (Test)"],
         is_followup=True,
+        current_time_str="2026-12-07 周一 12:55（中午）",
     )
     sys_prompt = msgs[0]["content"]
+    assert "【当前时间】2026-12-07 周一 12:55（中午）" in sys_prompt
     assert "【群聊场景】" in sys_prompt
     assert "阿明、Luna (Test)、Kai (Test)" in sys_prompt
     assert "顺势接力/捧哏" in sys_prompt
     assert "阿明（回复 Luna (Test)「别去上次那家太咸了」）: 那换巷尾那家呗" in msgs[1]["content"]
+
+    assert "（" in format_current_time_cn("Asia/Shanghai")
+    assert DirectorArbiter().max_tokens == 800
 
     guard = TurnGuard(max_consecutive_ai_turns=2)
     assert guard.remaining_turns(0) == 2

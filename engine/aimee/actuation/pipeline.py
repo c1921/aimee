@@ -61,14 +61,18 @@ class ActuationPipeline:
         trigger_event_id: str,
         raw_reply: str,
         reply_to_event_id: str | None = None,
+        read_delay_range: tuple[float, float] | None = None,
     ) -> list[tuple[str, str]]:
         """Executes humanized delivery and returns a list of `(event_id, bubble_text)` pairs."""
         bubbles = split_bubbles(raw_reply, max_bubbles=self.max_bubbles)
         if not bubbles:
             return []
 
+        effective_read_range = (
+            self.read_delay_range if read_delay_range is None else read_delay_range
+        )
         async with self._get_room_lock(room_id):
-            read_delay = random.uniform(*self.read_delay_range)
+            read_delay = random.uniform(*effective_read_range)
             if read_delay > 0:
                 await asyncio.sleep(read_delay)
             await self.ipc.send_command(

@@ -82,7 +82,7 @@ impl GatewayConfig {
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,aimee_gateway=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("warn,aimee_gateway=debug"));
 
     tracing_subscriber::fmt()
         .with_env_filter(filter)

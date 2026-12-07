@@ -158,6 +158,7 @@ def build_arbiter_messages(
     candidates: list[CandidateBrief],
     scene_context: str = "",
     remaining_ai_turns: int = 2,
+    current_time_str: str = "",
 ) -> tuple[list[dict[str, str]], dict[int, str]]:
     """Builds compact arbiter prompt messages and a 1-based index -> event_id lookup table."""
     non_ooc = [
@@ -195,6 +196,8 @@ def build_arbiter_messages(
         f"【剩余连续 AI 发言预算】remaining_ai_turns = {remaining_ai_turns}"
         + ("（禁止填写 followup_account，必须为 null）" if remaining_ai_turns < 2 else ""),
     ]
+    if current_time_str.strip():
+        sections.insert(1, f"【当前时间】{current_time_str.strip()}")
     if scene_context.strip():
         sections.append(f"【当前房间场景/导演设定】\n{scene_context.strip()}")
     sections.append("【在场候选角色】\n" + "\n".join(cand_lines))
@@ -219,7 +222,7 @@ class DirectorArbiter:
         *,
         llm: OpenAICompatibleLLMClient | None = None,
         arbiter_model: str = "",
-        max_tokens: int = 300,
+        max_tokens: int = 800,
         temperature: float = 0.2,
     ) -> None:
         self.llm = llm
@@ -239,6 +242,7 @@ class DirectorArbiter:
         trigger_body: str = "",
         scene_context: str = "",
         remaining_ai_turns: int = 2,
+        current_time_str: str = "",
     ) -> ArbiterResult:
         if not candidates:
             return ArbiterResult(decision="ignore", reason="no visible candidates")
@@ -281,6 +285,7 @@ class DirectorArbiter:
             candidates=candidates,
             scene_context=scene_context,
             remaining_ai_turns=remaining_ai_turns,
+            current_time_str=current_time_str,
         )
 
         try:
