@@ -417,7 +417,7 @@ class IdleSummarizer:
                 ],
                 model=self.summary_model or None,
                 temperature=0.2,
-                max_tokens=1200,
+                max_tokens=2400,
             )
             extracted = SummaryExtractionOutput.model_validate(raw_json)
         except (RuntimeError, httpx.HTTPError, ValueError, KeyError, ValidationError) as exc:
