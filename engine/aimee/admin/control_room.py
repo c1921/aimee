@@ -25,6 +25,14 @@ class ControlActions(Protocol):
     ) -> str: ...
     async def wake_account(self, target: str, *, mentions: list[str] | None = None) -> str: ...
     async def set_paused(self, paused: bool) -> str: ...
+    async def inspect_memories_cmd(
+        self,
+        target: str,
+        query: str = "",
+        *,
+        mentions: list[str] | None = None,
+    ) -> str: ...
+    async def summarize_now_cmd(self, room_id: str | None = None) -> str: ...
 
 
 @dataclass(slots=True)
@@ -42,6 +50,8 @@ _HELP_TEXT = (
     '• !state @luna mood=有点委屈 energy=60 location=便利店 — 修改状态（支持 +/- 相对增减与引号）\n'
     '• !state @luna affinity=+5 trust=75 tag=损友 notes="请客吃了烧烤" — 微调与发言者的关系（可用 target=@user 指定对象）\n'
     "• !reload [--reset-state] — 热重载角色卡与世界书（默认保留已演化状态）\n"
+    "• !memories @luna [关键词] — 查看角色 L2 记忆与约定，或测试混合检索（别名 !mem）\n"
+    "• !summarize [!room_id] — 手动触发冷场房间 L2 记忆压缩\n"
     "• !pause [on|off] — 暂停或恢复引擎自动回复\n"
     "• !resume — 恢复引擎自动回复\n"
     "• !wake @luna — 手动唤醒角色至网关热池\n"
@@ -198,7 +208,26 @@ class ControlRoomHandler:
             msg = await actions.set_paused(False)
             return CommandResult(handled=True, reply_text=msg)
 
+        if cmd in {"/memories", "/mem"}:
+            if not args:
+                return CommandResult(
+                    handled=True,
+                    reply_text="Usage: /memories <@character> [query]",
+                )
+            target = args[0].rstrip(":：").strip()
+            query = " ".join(args[1:]).strip()
+            report = await actions.inspect_memories_cmd(target, query, mentions=mentions)
+            return CommandResult(handled=True, reply_text=report)
+
+        if cmd == "/summarize":
+            room_id = args[0].strip() if args else None
+            report = await actions.summarize_now_cmd(room_id=room_id)
+            return CommandResult(handled=True, reply_text=report)
+
         return CommandResult(
             handled=True,
-            reply_text="Unknown command. Supported: /inspect, /state, /reload, /pause, /resume, /wake, /help",
+            reply_text=(
+                "Unknown command. Supported: "
+                "/inspect, /state, /memories, /summarize, /reload, /pause, /resume, /wake, /help"
+            ),
         )

@@ -43,6 +43,18 @@ def format_current_time_cn(timezone_name: str = "Asia/Shanghai", now: datetime |
         period = "晚上"
     return f"{dt.strftime('%Y-%m-%d')} {_WEEKDAY_CN[dt.weekday()]} {dt.strftime('%H:%M')}（{period}）"
 
+
+def format_timestamp_cn(ts_ms: int | None, timezone_name: str = "Asia/Shanghai") -> str:
+    if not ts_ms:
+        return ""
+    tz: Any
+    try:
+        tz = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = timezone(timedelta(hours=8))
+    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=tz)
+    return f"{dt.strftime('%m-%d')} {_WEEKDAY_CN[dt.weekday()]} {dt.strftime('%H:%M')}"
+
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 def _build_format_rules(*, is_direct: bool, is_followup: bool) -> str:
@@ -178,6 +190,9 @@ def build_chat_messages(
     state: dict[str, Any] | None,
     recent_messages: list[dict[str, Any]],
     lore_hits: list[dict[str, Any]] | None = None,
+    memories: list[dict[str, Any]] | None = None,
+    active_promises: list[dict[str, Any]] | None = None,
+    cross_room_snippets: list[dict[str, Any]] | None = None,
     ooc_directive: str = "",
     relationship: dict[str, Any] | None = None,
     active_speaker_name: str = "对方",
@@ -187,6 +202,7 @@ def build_chat_messages(
     is_followup: bool = False,
     current_time_str: str = "",
     focus_quote: str = "",
+    timezone_name: str = "Asia/Shanghai",
 ) -> list[dict[str, str]]:
     """Builds OpenAI-compatible chat messages from character card, dynamic state, relationship, lore, and L1 history."""
     char_name = character.chat_name
@@ -249,6 +265,59 @@ def build_chat_messages(
     if lore_hits:
         lore_lines = [f"- {item['title']}: {_expand(str(item['content']))}" for item in lore_hits]
         persona_parts.append("【世界观/背景记忆】\n" + "\n".join(lore_lines))
+
+    if memories:
+        mem_lines: list[str] = []
+        for item in memories:
+            mtype = str(item.get("mem_type") or "episode")
+            scope = str(item.get("scope") or "shared")
+            if mtype == "user_fact":
+                tag = "对方印象"
+            elif mtype == "promise":
+                tag = "过往约定"
+            elif scope == "dm":
+                tag = "私聊回忆"
+            else:
+                tag = "跨场景回忆"
+            content_text = _expand(str(item.get("content") or "").strip())
+            if content_text:
+                mem_lines.append(f"- [{tag}] {content_text}")
+        if mem_lines:
+            persona_parts.append(
+                "【跨场景相关记忆（你自然记得的过往经历，请自然衔接不要生硬背诵）】\n"
+                + "\n".join(mem_lines)
+            )
+
+    if active_promises:
+        prom_lines: list[str] = []
+        for prom in active_promises:
+            content_text = _expand(str(prom.get("content") or "").strip())
+            if not content_text:
+                continue
+            due_str = format_timestamp_cn(prom.get("due_at"), timezone_name)
+            if due_str:
+                prom_lines.append(f"- [{due_str}] {content_text}")
+            else:
+                prom_lines.append(f"- {content_text}")
+        if prom_lines:
+            persona_parts.append(
+                "【尚未履行的约定（跨群聊/私聊均有效，如对方提起请自然延续）】\n"
+                + "\n".join(prom_lines)
+            )
+
+    if cross_room_snippets:
+        bridge_lines: list[str] = []
+        for msg in cross_room_snippets:
+            scene_tag = "私聊" if msg.get("is_direct") else "群聊"
+            sname = str(msg.get("sender_name") or "对方").strip()
+            content_text = str(msg.get("content") or "").strip()
+            if content_text:
+                bridge_lines.append(f"- [{scene_tag}] {sname}: {content_text}")
+        if bridge_lines:
+            persona_parts.append(
+                "【刚才在另一场景的近期对话（仅作自然记忆衔接参考）】\n"
+                + "\n".join(bridge_lines)
+            )
 
     if not is_direct:
         group_lines = ["【群聊场景】"]
@@ -417,6 +486,9 @@ class OpenAICompatibleLLMClient:
         state: dict[str, Any] | None,
         recent_messages: list[dict[str, Any]],
         lore_hits: list[dict[str, Any]] | None = None,
+        memories: list[dict[str, Any]] | None = None,
+        active_promises: list[dict[str, Any]] | None = None,
+        cross_room_snippets: list[dict[str, Any]] | None = None,
         ooc_directive: str = "",
         relationship: dict[str, Any] | None = None,
         active_speaker_name: str = "对方",
@@ -426,6 +498,7 @@ class OpenAICompatibleLLMClient:
         is_followup: bool = False,
         current_time_str: str = "",
         focus_quote: str = "",
+        timezone_name: str = "Asia/Shanghai",
     ) -> str:
         if not self.is_configured:
             raise RuntimeError(
@@ -437,6 +510,9 @@ class OpenAICompatibleLLMClient:
             state=state,
             recent_messages=recent_messages,
             lore_hits=lore_hits,
+            memories=memories,
+            active_promises=active_promises,
+            cross_room_snippets=cross_room_snippets,
             ooc_directive=ooc_directive,
             relationship=relationship,
             active_speaker_name=active_speaker_name,
@@ -446,12 +522,77 @@ class OpenAICompatibleLLMClient:
             is_followup=is_followup,
             current_time_str=current_time_str,
             focus_quote=focus_quote,
+            timezone_name=timezone_name,
         )
         return await self._post_completion(
             messages=messages,
             model=self.model,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
+            json_mode=False,
+        )
+
+    async def generate_proactive_message(
+        self,
+        *,
+        character: LoadedCharacter,
+        state: dict[str, Any] | None,
+        recent_messages: list[dict[str, Any]],
+        trigger_kind: str,
+        promise_content: str = "",
+        promise_due_str: str = "",
+        lore_hits: list[dict[str, Any]] | None = None,
+        memories: list[dict[str, Any]] | None = None,
+        active_promises: list[dict[str, Any]] | None = None,
+        relationship: dict[str, Any] | None = None,
+        active_speaker_name: str = "对方",
+        current_time_str: str = "",
+        timezone_name: str = "Asia/Shanghai",
+    ) -> str:
+        if not self.is_configured:
+            raise RuntimeError(
+                "LLM is not configured (set AIMEE_LLM_BASE_URL, AIMEE_LLM_API_KEY, AIMEE_CHAT_MODEL in .env)"
+            )
+
+        messages = build_chat_messages(
+            character=character,
+            state=state,
+            recent_messages=recent_messages,
+            lore_hits=lore_hits,
+            memories=memories,
+            active_promises=active_promises,
+            relationship=relationship,
+            active_speaker_name=active_speaker_name,
+            max_turns=16,
+            is_direct=True,
+            current_time_str=current_time_str,
+            timezone_name=timezone_name,
+        )
+
+        if trigger_kind == "promise_due":
+            due_hint = f"（约定时间：{promise_due_str}）" if promise_due_str else ""
+            directive = (
+                f"【主动私信触发：约定时间已到】\n"
+                f"你之前和 {active_speaker_name} 约好：{promise_content}{due_hint}。\n"
+                "现在时间到了，请你像真正的朋友一样主动发 1 到 2 条简短自然的口语气泡（用 `||` 分隔）"
+                "喊对方/确认出发或进展。不要像闹钟或机器人播报提醒，也不要自我介绍。"
+            )
+        else:
+            location = str(state.get("location", character.default_location)) if state else character.default_location
+            activity = str(state.get("activity", character.default_activity)) if state else character.default_activity
+            directive = (
+                f"【主动私信触发：日常随口冒泡】\n"
+                f"你此刻在「{location}」，正在「{activity}」，已经有一阵没和 {active_speaker_name} 说话了。\n"
+                "请结合你当下的生活状态或共同回忆，顺口发 1 到 2 条轻松简短的气泡（用 `||` 分隔）跟对方搭句话，"
+                "不要长篇大论，不要说“好久不见系统提醒”。"
+            )
+
+        messages.append({"role": "user", "content": directive})
+        return await self._post_completion(
+            messages=messages,
+            model=self.model,
+            temperature=self.temperature,
+            max_tokens=260,
             json_mode=False,
         )
 

@@ -37,6 +37,10 @@ class GatewayIpcClient:
         self._pending_acks: dict[str, asyncio.Future[CmdAckEvent]] = {}
         self._stop_event = asyncio.Event()
 
+    @property
+    def is_connected(self) -> bool:
+        return self._ws is not None
+
     async def send_command(
         self,
         cmd: OutboundCommand,

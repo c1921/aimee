@@ -18,11 +18,21 @@ from aimee.director.arbiter import CandidateBrief, DirectorArbiter, detect_expli
 from aimee.director.ooc import build_scene_context_patch, parse_ooc
 from aimee.director.turn_guard import TurnGuard
 from aimee.ipc_client import GatewayIpcClient
-from aimee.life_loop.wake_gate import WakeGateLoop
-from aimee.llm.client import OpenAICompatibleLLMClient, format_current_time_cn
+from aimee.life_loop.schedule import (
+    get_local_date_str,
+    normalize_presence,
+    resolve_active_slot,
+)
+from aimee.life_loop.wake_gate import ProactiveTrigger, WakeGateLoop
+from aimee.llm.client import (
+    OpenAICompatibleLLMClient,
+    format_current_time_cn,
+    format_timestamp_cn,
+)
 from aimee.logging_setup import configure_logging
 from aimee.memory.db import Database
-from aimee.memory.lorebook import match_lorebook_entries
+from aimee.memory.embeddings import EmbeddingProvider
+from aimee.memory.lorebook import match_lorebook_entries, sync_lorebook_vectors
 from aimee.memory.summarizer import IdleSummarizer
 from aimee.persona.identity import IdentityMapper, resolve_character_ref
 from aimee.persona.loader import LoadedCharacter, PersonaLoader
@@ -74,6 +84,12 @@ class AimeeEngine:
             api_key=settings.llm_api_key,
             model=settings.chat_model,
         )
+        self.embedder = EmbeddingProvider(
+            base_url=settings.effective_embedding_base_url,
+            api_key=settings.effective_embedding_api_key,
+            model=settings.embedding_model,
+            requested_dim=settings.embedding_dim,
+        )
         self.arbiter = DirectorArbiter(
             llm=self.llm,
             arbiter_model=settings.effective_arbiter_model,
@@ -82,7 +98,9 @@ class AimeeEngine:
         self.state_machine = PersonaStateMachine(
             db=self.db,
             llm=self.llm,
+            embedder=self.embedder,
             state_model=settings.effective_state_model,
+            timezone=settings.timezone,
         )
 
         # Multi-account group chat safety & burst coalescing state
@@ -100,19 +118,67 @@ class AimeeEngine:
             on_connect=self.on_ipc_connected,
         )
         self.actuation = ActuationPipeline(self.ipc)
-        self.summarizer = IdleSummarizer(self.db)
-        self.wake_gate = WakeGateLoop(self.characters, self.summarizer)
+        self.summarizer = IdleSummarizer(
+            self.db,
+            idle_threshold_ms=settings.idle_summary_minutes * 60 * 1000,
+            llm=self.llm,
+            embedder=self.embedder,
+            identity_mapper=self.identity_mapper,
+            characters=self.characters,
+            summary_model=settings.effective_state_model,
+            timezone=settings.timezone,
+        )
+        self.wake_gate = WakeGateLoop(
+            self.characters,
+            self.summarizer,
+            interval_seconds=float(settings.lifeloop_tick_seconds),
+            db=self.db,
+            ipc=self.ipc,
+            on_proactive_trigger=self.execute_proactive_trigger,
+            is_paused=lambda: self.paused,
+            wake_gate_min_minutes=settings.wake_gate_min_minutes,
+            wake_gate_max_minutes=settings.wake_gate_max_minutes,
+            daily_proactive_limit=settings.daily_proactive_limit,
+            proactive_min_idle_minutes=settings.proactive_min_idle_minutes,
+            schedule_protect_minutes=settings.schedule_protect_minutes,
+            default_timezone=settings.timezone,
+        )
 
     async def startup(self) -> None:
         await self.db.connect()
+        await self.embedder.initialize()
+        await self.db.ensure_vector_tables(self.embedder.signature, self.embedder.dim)
         known_names = await self.db.get_known_sender_names()
         self.identity_mapper.seed_observed(known_names)
         await self.reload_personas()
+        await self._backfill_memory_vectors()
+
+    async def _backfill_memory_vectors(self) -> int:
+        if not self.db.vec_enabled:
+            return 0
+        missing = await self.db.list_memories_without_vectors(limit=500)
+        if not missing:
+            return 0
+        texts = [str(row["content"]) for row in missing]
+        vectors = await self.embedder.embed_texts(texts)
+        written = 0
+        for row, vec in zip(missing, vectors, strict=True):
+            if vec is not None and await self.db.upsert_memory_embedding(int(row["id"]), vec):
+                written += 1
+        if written:
+            logger.info(
+                "backfilled %d/%d memory vectors (signature=%s)",
+                written,
+                len(missing),
+                self.embedder.signature,
+            )
+        return written
 
     async def shutdown(self) -> None:
         self.wake_gate.stop()
         self.ipc.stop()
         await self.state_machine.shutdown()
+        await self.embedder.close()
         await self.llm.close()
         await self.db.close()
 
@@ -146,6 +212,8 @@ class AimeeEngine:
             except (RuntimeError, TimeoutError, OSError) as exc:
                 logger.warning("failed to wake account %s on connect: %s", acc_id, exc)
 
+        await self.wake_gate.sync_schedules_and_presence_once(force_presence=True)
+
     async def _reload_personas_internal(
         self,
         *,
@@ -165,6 +233,7 @@ class AimeeEngine:
 
         lore = self.loader.load_all_lorebook_entries(self.characters)
         await self.db.sync_lorebook(lore)
+        await sync_lorebook_vectors(self.db, self.embedder)
         logger.info(
             "loaded %d character(s), %d lorebook entries (errors=%d, reset_state=%s)",
             len(self.characters),
@@ -218,11 +287,35 @@ class AimeeEngine:
         state = await self.db.get_character_state(char.account_id)
         rels = await self.db.list_relationships(char.account_id)
         ai_msg_count = await self.db.count_character_messages(char.account_id)
+        mem_count = await self.db.count_memories(char.account_id)
+        active_promises = await self.db.get_active_promises(char.account_id, limit=5)
+
+        tz_name = (
+            char.schedule.timezone
+            if char.schedule is not None and char.schedule.timezone.strip()
+            else self.settings.timezone
+        )
+        local_date = get_local_date_str(tz_name)
+        proactive_today = await self.db.count_proactive_today(char.account_id, local_date)
+        daily_limit = (
+            char.schedule.daily_proactive_limit
+            if char.schedule is not None and char.schedule.daily_proactive_limit is not None
+            else self.settings.daily_proactive_limit
+        )
+        active_slot = resolve_active_slot(char.schedule)
+        slot_summary = (
+            f"{active_slot.name} ({active_slot.start}-{active_slot.end}, "
+            f"presence={normalize_presence(active_slot.presence)}, "
+            f"proactive={'允许' if active_slot.proactive_allowed else '静默'})"
+            if active_slot is not None
+            else "未配置日程"
+        )
 
         lines = [
             f"【角色面板】{char.chat_name} ({char.account_id})",
             f"卡片：{char.card_path.name} ({char.spec} v{char.spec_version}) | 策略：{char.pool_policy} | 池状态：{db_char['pool_state'] if db_char else 'unknown'}",
-            f"引擎：{'已暂停' if self.paused else '运行中'} | 累计回复气泡：{ai_msg_count}",
+            f"引擎：{'已暂停' if self.paused else '运行中'} | 累计回复气泡：{ai_msg_count} | L2 记忆数：{mem_count} | 今日主动冒泡：{proactive_today}/{daily_limit}",
+            f"【生活节律】当前时段：{slot_summary}",
         ]
         if state:
             lines.append(
@@ -232,6 +325,12 @@ class AimeeEngine:
             lines.append(f"状态更新时间：{_format_ts(int(state['updated_at']))}")
         else:
             lines.append("【当前状态】暂无记录")
+
+        if active_promises:
+            lines.append("【待履约事项】")
+            for prom in active_promises:
+                due_str = format_timestamp_cn(prom.get("due_at"), tz_name) or "无精确时间"
+                lines.append(f"• [{due_str}] {prom['content']}")
 
         if rels:
             lines.append("【关系面板】")
@@ -403,6 +502,71 @@ class AimeeEngine:
         self.paused = paused
         return "Engine paused." if paused else "Engine resumed."
 
+    async def inspect_memories_cmd(
+        self,
+        target: str,
+        query: str = "",
+        *,
+        mentions: list[str] | None = None,
+    ) -> str:
+        char, err = resolve_character_ref(target, self.characters, mentions=mentions)
+        if err or char is None:
+            return err or f"未找到角色：{target}"
+
+        tz_name = (
+            char.schedule.timezone
+            if char.schedule is not None and char.schedule.timezone.strip()
+            else self.settings.timezone
+        )
+        cleaned_query = query.strip()
+        if cleaned_query:
+            q_vec = await self.embedder.embed_text(cleaned_query)
+            hits = await self.db.search_memories_hybrid(
+                char.account_id,
+                cleaned_query,
+                query_embedding=q_vec,
+                limit=8,
+            )
+            if not hits:
+                return f"【记忆检索】{char.chat_name} 未命中与「{cleaned_query}」相关的 L2 记忆。"
+            lines = [
+                f"【记忆检索】{char.chat_name} | 查询：{cleaned_query} | 向量：{self.embedder.signature}"
+            ]
+            for item in hits:
+                score = item.get("hybrid_score", 0.0)
+                due_hint = (
+                    f" due={format_timestamp_cn(item.get('due_at'), tz_name)}"
+                    if item.get("due_at")
+                    else ""
+                )
+                lines.append(
+                    f"• [{item['mem_type']}/{item['scope']} imp={item['importance']} score={score:.4f}{due_hint}] {item['content']}"
+                )
+            return "\n".join(lines)
+
+        recent = await self.db.list_memories(char.account_id, limit=12)
+        if not recent:
+            return f"【L2 记忆库】{char.chat_name} 暂无长期记忆记录。"
+        lines = [f"【L2 记忆库】{char.chat_name}（最近 {len(recent)} 条，向量：{self.embedder.signature}）"]
+        for item in recent:
+            due_hint = (
+                f" due={format_timestamp_cn(item.get('due_at'), tz_name)}"
+                if item.get("due_at")
+                else ""
+            )
+            status_hint = f" status={item['status']}" if item.get("mem_type") == "promise" else ""
+            lines.append(
+                f"• #{item['id']} [{item['mem_type']}/{item['scope']} imp={item['importance']}{status_hint}{due_hint}] {item['content']}"
+            )
+        return "\n".join(lines)
+
+    async def summarize_now_cmd(self, room_id: str | None = None) -> str:
+        if room_id:
+            count = await self.summarizer.scan_and_summarize_once(force_room_id=room_id)
+            return f"已完成房间 {room_id} 的 L2 记忆归档检查（处理房间数：{count}）。"
+        count = await self.summarizer.scan_and_summarize_once()
+        return f"已完成冷场房间 L2 记忆归档扫描（本次归档房间数：{count}）。"
+
     def _pick_control_reply_account(self, visible_to: list[str]) -> str | None:
         if not visible_to:
             return None
@@ -491,14 +655,6 @@ class AimeeEngine:
         min_timestamp_ms: int = 0,
     ) -> list[tuple[str, str]]:
         sanitized_trigger_body = self.identity_mapper.sanitize_text(trigger_body)
-        lore_hits = await match_lorebook_entries(
-            self.db,
-            sanitized_trigger_body,
-            scope=room_id,
-            character_id=char.account_id,
-        )
-        logger.debug("matched %d lorebook entries for reply (%s)", len(lore_hits), char.account_id)
-
         state = await self.db.get_character_state(char.account_id)
         relationship = await self.db.get_relationship(char.account_id, speaker_id)
         raw_history = await self.db.get_recent_messages(
@@ -506,6 +662,58 @@ class AimeeEngine:
             limit=self.settings.l1_history_limit,
         )
         sanitized_history = self.identity_mapper.sanitize_messages(raw_history)
+
+        recent_non_ooc_texts = [
+            str(m.get("content") or "").strip()
+            for m in sanitized_history[-4:]
+            if m.get("sender_type") != "ooc" and str(m.get("content") or "").strip()
+        ]
+        recent_context = "\n".join(recent_non_ooc_texts[-3:])
+
+        lore_hits = await match_lorebook_entries(
+            self.db,
+            sanitized_trigger_body,
+            recent_context=recent_context,
+            embedder=self.embedder,
+            scope=room_id,
+            character_id=char.account_id,
+            limit=self.settings.lorebook_top_k,
+            max_chars=self.settings.lorebook_max_chars,
+        )
+        logger.debug("matched %d lorebook entries for reply (%s)", len(lore_hits), char.account_id)
+
+        mem_query = sanitized_trigger_body or recent_context
+        mem_query_vec = (
+            await self.embedder.embed_text(f"{sanitized_trigger_body}\n{recent_context}".strip()[:400])
+            if mem_query
+            else None
+        )
+        mem_scopes = ["shared", "dm"] if is_direct else ["shared"]
+        recalled_memories = await self.db.search_memories_hybrid(
+            char.account_id,
+            mem_query,
+            query_embedding=mem_query_vec,
+            limit=self.settings.memory_top_k,
+            scopes=mem_scopes,
+        )
+        active_promises = await self.db.get_active_promises(
+            char.account_id,
+            target_user_id=speaker_id if is_direct else None,
+            limit=5,
+        )
+        active_promise_ids = {int(p["id"]) for p in active_promises}
+        recalled_memories = [
+            m for m in recalled_memories if int(m["id"]) not in active_promise_ids
+        ]
+
+        bridge_since_ms = int(time.time() * 1000) - 2 * 3600 * 1000
+        raw_cross_snippets = await self.db.get_recent_cross_room_snippets(
+            char.account_id,
+            exclude_room_id=room_id,
+            since_ms=bridge_since_ms,
+            limit=6,
+        )
+        cross_room_snippets = self.identity_mapper.sanitize_messages(raw_cross_snippets)
 
         scene_ctx = json.loads(room.get("scene_context_json") or "{}")
         ooc_directive = self.identity_mapper.sanitize_text(
@@ -545,6 +753,9 @@ class AimeeEngine:
                 state=state,
                 recent_messages=sanitized_history,
                 lore_hits=lore_hits,
+                memories=recalled_memories,
+                active_promises=active_promises,
+                cross_room_snippets=cross_room_snippets,
                 ooc_directive=ooc_directive,
                 relationship=relationship,
                 active_speaker_name=speaker_name,
@@ -554,6 +765,7 @@ class AimeeEngine:
                 is_followup=is_followup,
                 current_time_str=current_time_str,
                 focus_quote=focus_quote,
+                timezone_name=self.settings.timezone,
             )
         except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             logger.error("LLM reply generation failed for %s: %s", char.account_id, exc)
@@ -606,6 +818,166 @@ class AimeeEngine:
             )
 
         return sent_bubbles
+
+    async def execute_proactive_trigger(self, trigger: ProactiveTrigger) -> bool:
+        """Executes a gated proactive DM (due promise reminder or idle bubble)."""
+        if self.paused or not self.llm.is_configured:
+            return False
+        char = self.characters.get(trigger.account_id)
+        if char is None:
+            return False
+
+        async with self._get_room_director_lock(trigger.room_id):
+            room = await self.db.get_room(trigger.room_id)
+            if room is not None and int(room.get("is_muted") or 0) == 1:
+                return False
+
+            promise_id: int | None = None
+            promise_content = ""
+            promise_due_str = ""
+            tz_name = (
+                char.schedule.timezone
+                if char.schedule is not None and char.schedule.timezone.strip()
+                else self.settings.timezone
+            )
+            if trigger.kind == "promise_due" and trigger.memory is not None:
+                promise_id = int(trigger.memory["id"])
+                active_list = await self.db.get_active_promises(char.account_id, limit=20)
+                if not any(int(p["id"]) == promise_id for p in active_list):
+                    return False
+                promise_content = self.identity_mapper.sanitize_text(
+                    str(trigger.memory.get("content") or "")
+                )
+                promise_due_str = format_timestamp_cn(trigger.memory.get("due_at"), tz_name)
+
+            state = await self.db.get_character_state(char.account_id)
+            target_uid = trigger.target_user_id
+            if not target_uid and self.settings.human_id_set:
+                target_uid = next(iter(sorted(self.settings.human_id_set)))
+            relationship = (
+                await self.db.get_relationship(char.account_id, target_uid) if target_uid else None
+            )
+            speaker_name = (
+                self.identity_mapper.resolve_name(target_uid) if target_uid else "对方"
+            )
+
+            raw_history = await self.db.get_recent_messages(trigger.room_id, limit=20)
+            sanitized_history = self.identity_mapper.sanitize_messages(raw_history)
+
+            query_seed = (
+                promise_content
+                or (
+                    f"{state['location']} {state['activity']}"
+                    if state
+                    else f"{char.default_location} {char.default_activity}"
+                )
+            )
+            q_vec = await self.embedder.embed_text(query_seed) if query_seed else None
+            recalled_memories = await self.db.search_memories_hybrid(
+                char.account_id,
+                query_seed,
+                query_embedding=q_vec,
+                limit=self.settings.memory_top_k,
+                scopes=["shared", "dm"],
+            )
+            lore_hits = await match_lorebook_entries(
+                self.db,
+                query_seed,
+                embedder=self.embedder,
+                scope=trigger.room_id,
+                character_id=char.account_id,
+                limit=self.settings.lorebook_top_k,
+                max_chars=self.settings.lorebook_max_chars,
+            )
+            active_promises = await self.db.get_active_promises(
+                char.account_id,
+                target_user_id=target_uid or None,
+                limit=5,
+            )
+
+            current_time_str = format_current_time_cn(tz_name)
+            try:
+                raw_reply = await self.llm.generate_proactive_message(
+                    character=char,
+                    state=state,
+                    recent_messages=sanitized_history,
+                    trigger_kind=trigger.kind,
+                    promise_content=promise_content,
+                    promise_due_str=promise_due_str,
+                    lore_hits=lore_hits,
+                    memories=recalled_memories,
+                    active_promises=active_promises,
+                    relationship=relationship,
+                    active_speaker_name=speaker_name,
+                    current_time_str=current_time_str,
+                    timezone_name=tz_name,
+                )
+            except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                logger.error(
+                    "proactive LLM generation failed for %s (%s): %s",
+                    char.account_id,
+                    trigger.kind,
+                    exc,
+                )
+                return False
+
+            active_key = (trigger.room_id, char.account_id)
+            self._active_ai_senders.add(active_key)
+            try:
+                sent_bubbles = await self.actuation.send_humanized_reply(
+                    account_id=char.account_id,
+                    room_id=trigger.room_id,
+                    trigger_event_id="",
+                    raw_reply=raw_reply,
+                    reply_to_event_id=None,
+                    skip_read_receipt=True,
+                    max_bubbles=2,
+                )
+                for sent_event_id, _ in sent_bubbles:
+                    self._remember_own_event(sent_event_id)
+            finally:
+                self._active_ai_senders.discard(active_key)
+
+            if not sent_bubbles:
+                return False
+
+            now_ms = int(time.time() * 1000)
+            for idx, (sent_event_id, bubble_text) in enumerate(sent_bubbles):
+                await self.db.record_message(
+                    event_id=sent_event_id,
+                    room_id=trigger.room_id,
+                    sender_id=char.account_id,
+                    sender_name=char.chat_name,
+                    sender_type="ai",
+                    content=bubble_text,
+                    reply_to_id=None,
+                    created_at=now_ms + idx,
+                )
+            await self.db.touch_character_active(char.account_id)
+            if promise_id is not None:
+                await self.db.mark_promise_status(
+                    promise_id,
+                    "triggered",
+                    triggered_at_ms=now_ms,
+                )
+            await self.db.record_proactive_log(
+                account_id=char.account_id,
+                room_id=trigger.room_id,
+                target_user_id=target_uid,
+                trigger_type=trigger.kind,
+                local_date=trigger.local_date,
+                memory_id=promise_id,
+                sent_event_id=sent_bubbles[0][0],
+                created_at=now_ms,
+            )
+            logger.info(
+                "sent proactive %s from %s to room=%s (%d bubble(s))",
+                trigger.kind,
+                char.account_id,
+                trigger.room_id,
+                len(sent_bubbles),
+            )
+            return True
 
     async def on_room_message(self, event: RoomMessageEvent) -> None:
         # Continuously learn latest human/character display names for @user_id sanitization.
@@ -664,6 +1036,19 @@ class AimeeEngine:
         is_ai_sender = (
             event.sender.user_id in self.characters
             or event.sender.user_id == self.admin_account_id
+        )
+
+        # Track room membership for cross-scene L2 fan-out & proactive DM lookup.
+        participant_pairs: list[tuple[str, str]] = [
+            (event.sender.user_id, "ai" if is_ai_sender else "human")
+        ]
+        for visible_acc in event.visible_to:
+            if visible_acc in self.characters:
+                participant_pairs.append((visible_acc, "ai"))
+        await self.db.upsert_room_participants(
+            event.room_id,
+            participant_pairs,
+            seen_at_ms=event.timestamp_ms,
         )
 
         # 2. Suppress Matrix sync echoes of our own AI bubbles arriving via other hot accounts
