@@ -56,6 +56,7 @@ class AimeeEngine:
             static_overrides=settings.parsed_user_display_names,
         )
         self.characters: dict[str, LoadedCharacter] = {}
+        self._hot_accounts: set[str] = set()
         self.control_handler = ControlRoomHandler()
         self.turn_guard = TurnGuard(max_consecutive_ai_turns=2)
         self.arbiter = DirectorArbiter()
@@ -95,8 +96,15 @@ class AimeeEngine:
         await self.llm.close()
         await self.db.close()
 
+    async def _mark_character_hot(self, account_id: str) -> None:
+        if account_id not in self.characters or account_id in self._hot_accounts:
+            return
+        await self.db.set_character_pool_state(account_id, "hot")
+        self._hot_accounts.add(account_id)
+
     async def on_ipc_connected(self) -> None:
         """Ensure admin (when control room is configured) and pinned characters are awake in the gateway hot pool."""
+        self._hot_accounts.clear()
         wake_targets: list[str] = []
         if self.settings.control_room_id.strip():
             wake_targets.append(self.admin_account_id)
@@ -107,10 +115,13 @@ class AimeeEngine:
         for acc_id in wake_targets:
             try:
                 ack = await self.ipc.send_command(PoolWakeCmd(account_id=acc_id), wait_ack=True)
+                ok = bool(ack and ack.ok)
+                if ok:
+                    await self._mark_character_hot(acc_id)
                 logger.info(
                     "synced account %s wake ok=%s",
                     acc_id,
-                    ack.ok if ack else False,
+                    ok,
                 )
             except (RuntimeError, TimeoutError, OSError) as exc:
                 logger.warning("failed to wake account %s on connect: %s", acc_id, exc)
@@ -360,6 +371,7 @@ class AimeeEngine:
         account_id = char.account_id if char is not None else target
         ack = await self.ipc.send_command(PoolWakeCmd(account_id=account_id), wait_ack=True)
         if ack and ack.ok:
+            await self._mark_character_hot(account_id)
             return f"Woke {account_id}."
         return f"Failed to wake {account_id}: {ack.error if ack else 'no ack'}"
 
@@ -377,6 +389,8 @@ class AimeeEngine:
     async def on_room_message(self, event: RoomMessageEvent) -> None:
         # Continuously learn latest human/character display names for @user_id sanitization.
         self.identity_mapper.observe(event.sender.user_id, event.sender.display_name)
+        for visible_acc in event.visible_to:
+            await self._mark_character_hot(visible_acc)
 
         is_control = bool(
             self.settings.control_room_id and event.room_id == self.settings.control_room_id

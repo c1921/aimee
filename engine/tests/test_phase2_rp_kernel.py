@@ -478,7 +478,11 @@ async def test_control_room_commands_and_hot_reload_and_pause(tmp_path: Path) ->
             bubble_gap_range=(0.0, 0.0),
         )
 
-        async def _send_ctrl(body: str, sender_id: str = "@you:matrix.example.com") -> str | None:
+        async def _send_ctrl(
+            body: str,
+            sender_id: str = "@you:matrix.example.com",
+            mentions: list[str] | None = None,
+        ) -> str | None:
             before = len(fake_ipc.sent)
             ev = RoomMessageEvent.model_validate(
                 {
@@ -488,7 +492,7 @@ async def test_control_room_commands_and_hot_reload_and_pause(tmp_path: Path) ->
                     "is_direct": False,
                     "visible_to": ["@test-luna:matrix.example.com", "@aimee-admin:matrix.example.com"],
                     "sender": {"user_id": sender_id, "display_name": "阿明"},
-                    "mentions": [],
+                    "mentions": mentions or [],
                     "msg_type": "text",
                     "body": body,
                     "timestamp_ms": 1764918000000 + before,
@@ -528,6 +532,21 @@ async def test_control_room_commands_and_hot_reload_and_pause(tmp_path: Path) ->
         woken_ids = [getattr(c, "account_id", "") for c in fake_ipc.sent if c.action == "pool.wake"]
         assert "@aimee-admin:matrix.example.com" in woken_ids
         assert "@test-luna:matrix.example.com" in woken_ids
+        luna_row = await engine.db.get_character("@test-luna:matrix.example.com")
+        assert luna_row is not None and luna_row["pool_state"] == "hot"
+
+        # Element X multi-word mention pills ("Luna (Test)") work for !state view & update
+        pill_view = await _send_ctrl(
+            "!state Luna (Test)",
+            mentions=["@test-luna:matrix.example.com"],
+        )
+        assert pill_view is not None and "【角色面板】Luna (Test)" in pill_view and "池状态：hot" in pill_view
+
+        pill_update = await _send_ctrl(
+            "!state Luna (Test): mood=喝着热可可",
+            mentions=["@test-luna:matrix.example.com"],
+        )
+        assert pill_update is not None and "喝着热可可" in pill_update
 
         # /state @luna mood=... energy=... affinity=... trust=...
         state_resp = await _send_ctrl(

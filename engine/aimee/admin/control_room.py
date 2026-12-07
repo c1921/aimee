@@ -124,7 +124,8 @@ class ControlRoomHandler:
             if not args:
                 summary = await actions.inspect_overview()
                 return CommandResult(handled=True, reply_text=summary)
-            summary = await actions.inspect_target(args[0], mentions=mentions)
+            target = " ".join(args).rstrip(":：").strip()
+            summary = await actions.inspect_target(target, mentions=mentions)
             return CommandResult(handled=True, reply_text=summary)
 
         if cmd == "/state":
@@ -133,14 +134,23 @@ class ControlRoomHandler:
                     handled=True,
                     reply_text="Usage: /state <@character> [mood=... location=... activity=... energy=... affinity=... trust=...]",
                 )
-            target = args[0]
-            if len(args) == 1:
+            first_kv_idx = next((idx for idx, tok in enumerate(args) if "=" in tok), len(args))
+            target_tokens = args[:first_kv_idx]
+            kv_tokens = args[first_kv_idx:]
+            if not target_tokens:
+                return CommandResult(
+                    handled=True,
+                    reply_text="Usage: /state <@character> [mood=... location=... activity=... energy=... affinity=... trust=...]",
+                )
+
+            target = " ".join(target_tokens).rstrip(":：").strip()
+            if not kv_tokens:
                 summary = await actions.get_character_state_report(target, mentions=mentions)
                 return CommandResult(handled=True, reply_text=summary)
 
             updates: dict[str, str] = {}
             bad_tokens: list[str] = []
-            for token in args[1:]:
+            for token in kv_tokens:
                 if "=" not in token:
                     bad_tokens.append(token)
                     continue
@@ -171,7 +181,8 @@ class ControlRoomHandler:
         if cmd == "/wake":
             if not args:
                 return CommandResult(handled=True, reply_text="Usage: /wake <@character>")
-            msg = await actions.wake_account(args[0], mentions=mentions)
+            target = " ".join(args).rstrip(":：").strip()
+            msg = await actions.wake_account(target, mentions=mentions)
             return CommandResult(handled=True, reply_text=msg)
 
         if cmd == "/pause":

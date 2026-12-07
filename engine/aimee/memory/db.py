@@ -259,6 +259,14 @@ class Database:
             )
             await self.conn.commit()
 
+    async def set_character_pool_state(self, account_id: str, pool_state: str) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE characters SET pool_state = ? WHERE account_id = ?",
+                (pool_state, account_id),
+            )
+            await self.conn.commit()
+
     async def get_character_state(self, account_id: str) -> dict[str, Any] | None:
         cursor = await self.conn.execute(
             "SELECT * FROM character_states WHERE account_id = ?",
