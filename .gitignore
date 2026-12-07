@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+AGENTS.local.md
+*.local.md
 
 # Persistent runtime data (keep directory skeleton only)
 data/*

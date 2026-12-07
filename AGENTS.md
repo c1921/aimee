@@ -7,6 +7,7 @@
   - Docs, scripts, `.env.example`, and tests must only use generic placeholders (`matrix.example.com`, `matrix.yourdomain.com`, `your-vps-host`, `@you:matrix.example.com`).
   - Character configs (`characters/*/card.json`, `schedule.yaml`) must use bare localparts (e.g. `"@test-luna"`), which `PersonaLoader` resolves dynamically at runtime using `AIMEE_HOMESERVER_URL` from `.env`.
 - **Mandatory pre-commit audit**: Before every `git commit`, inspect `git status` and `git diff --cached` to confirm no secrets, personal domains, or server identifiers are staged.
+- **Local private ops memo**: Keep environment-specific deployment notes (SSH host alias, remote paths, container layout, live room/account conventions) in gitignored `AGENTS.local.md` in the repo root. Read `AGENTS.local.md` if present before running server/ops tasks, and never commit it.
 
 ## 2. Commit & Push After Changes (修改后及时分批提交并推送)
 
