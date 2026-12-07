@@ -409,8 +409,8 @@ async def test_group_chat_end_to_end_ignore_react_mention_relay_and_turn_guard(
         await engine.on_room_message(_make_group_event("$g4", "今晚大家去吃烧烤吗？", timestamp_ms=1_900_000_004_000))
         text_cmds = [c for c in fake_ipc.sent if isinstance(c, RoomSendTextCmd)]
         assert len(text_cmds) == 3
-        # First 2 bubbles from Luna quoting $g4
-        assert text_cmds[0].account_id == LUNA_ID and text_cmds[0].reply_to == "$g4"
+        # First 2 bubbles from Luna: $g4 is a single trailing message so redundant quote is omitted
+        assert text_cmds[0].account_id == LUNA_ID and text_cmds[0].reply_to is None
         assert text_cmds[1].account_id == LUNA_ID and text_cmds[1].reply_to is None
         # 3rd bubble from Kai (followup) quoting Luna's last bubble
         assert text_cmds[2].account_id == KAI_ID
@@ -686,7 +686,8 @@ async def test_ooc_plot_twist_updates_scene_without_polluting_perspective(tmp_pa
         assert len(captured_prompts) == 1
         sys_msg = captured_prompts[0][0]["content"]
         dialogue_msgs = "\n".join(m["content"] for m in captured_prompts[0][1:])
-        assert "【导演戏外提示" in sys_msg
+        assert "【当前正在发生的客观场景事实" in sys_msg
+        assert sys_msg.index("【当前正在发生的客观场景事实") > sys_msg.index("【群聊场景】")
         assert "老街整条街停电了" in sys_msg
         assert "老街整条街停电了" not in dialogue_msgs
         assert "大家那边也黑了吗？" in dialogue_msgs
@@ -768,11 +769,17 @@ def test_group_chat_prompt_includes_members_quote_context_and_followup_cue() -> 
     assert "1 到 3 条短气泡回复" in primary_msgs[0]["content"]
     assert "2 到 4 条短气泡" not in primary_msgs[0]["content"]
 
-    # Newlines inside LLM replies are split into separate bubbles cleanly
+    # Newlines inside LLM replies are split into separate bubbles cleanly,
+    # and Chinese overflow merges with `，` instead of an ASCII space
     assert split_bubbles("围巾我戴着呢\n妹妹这事怎么认识的||别让人尴尬", max_bubbles=3) == [
         "围巾我戴着呢",
         "妹妹这事怎么认识的",
         "别让人尴尬",
+    ]
+    assert split_bubbles("第一句||第二句||七点半我俩先玩着||你要是心里过不去", max_bubbles=3) == [
+        "第一句",
+        "第二句",
+        "七点半我俩先玩着，你要是心里过不去",
     ]
 
     assert "（" in format_current_time_cn("Asia/Shanghai")
@@ -815,8 +822,15 @@ async def test_arbiter_speaker_fairness_and_optional_quote() -> None:
             "decision": "reply",
             "primary_account": LUNA_ID,
             "followup_account": KAI_ID,
-            "reply_to_msg_index": None,
+            "reply_to_msg_index": 5,  # Points to single trailing human message -> suppressed
             "reason": "顺着最新一条接话无需引用",
+        },
+        {
+            "decision": "reply",
+            "primary_account": LUNA_ID,
+            "followup_account": None,
+            "reply_to_msg_index": 1,  # Points to earlier message -> quote preserved
+            "reason": "回溯更早的提问需要精准引用",
         },
         {
             "decision": "react",
@@ -846,6 +860,18 @@ async def test_arbiter_speaker_fairness_and_optional_quote() -> None:
     assert res_no_quote.primary_account == LUNA_ID
     assert res_no_quote.followup_account == KAI_ID
     assert res_no_quote.reply_to_event_id is None
+
+    res_earlier_quote = await arbiter.arbitrate(
+        room_id=GROUP_ROOM,
+        is_direct=False,
+        mentions=[],
+        recent_messages=recent,
+        candidates=cands,
+        trigger_event_id="$h3",
+        trigger_body="今天认识了个妹妹",
+    )
+    assert res_earlier_quote.decision == "reply"
+    assert res_earlier_quote.reply_to_event_id == "$h1"
 
     res_react_fallback = await arbiter.arbitrate(
         room_id=GROUP_ROOM,

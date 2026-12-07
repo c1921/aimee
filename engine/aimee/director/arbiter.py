@@ -26,20 +26,19 @@ _ARBITER_SYSTEM_PROMPT = (
     "   - 人类之间在聊与在场角色无关的事，插嘴会显得突兀；\n"
     "   - 话题已自然结束，没有继续接话的必要。\n"
     "2. `react`（吃瓜点赞 / 轻量微交互）：\n"
-    "   - 值得围观、捧场、调侃、自嘲或表达情绪（如发了好笑的梗、分享小喜讯、吐槽日常），"
-    "但不需要长篇回复刷屏时，选 1 位最贴合的角色回一个 Unicode 表情（如 😂、👀、👍、🔥、🎉、🍿、❤️、😮），"
+    "   - 人类发了没有明确提问的日常小倒霉、自嘲、玩梗、小喜讯或随口吐槽（如“奶茶碰翻了”“刚抽到卡”“笑死”），"
+    "更适合用轻量反应代替长篇刷屏时，**优先**选 1 位最贴合的角色回一个 Unicode 表情（如 😂、😱、👀、👍、🔥、🎉、🍿、❤️、😮），"
     "并用 `reply_to_msg_index` 指向对应消息编号。\n"
     "3. `reply`（角色发言）：\n"
-    "   - 群里抛出提问、邀约、情绪倾诉、八卦吐槽、角色擅长的话题，或受房间导演场景推动需要接话时；\n"
+    "   - 群里抛出提问、邀约、情绪倾诉、角色擅长的话题，或受房间导演场景推动需要接话时；\n"
     "   - `primary_account`：只选最贴合性格/专长/当前状态的 1 位主讲角色（绝不抢话）；\n"
     "   - **轮换防霸屏**：参考【最近发言分布】，若某角色已经连续主讲 2 轮及以上且最新消息未点名他，"
     "优先换另一位在场角色主讲，避免同一人包场刷屏；\n"
-    "   - `followup_account`（接力捧哏）：当 `remaining_ai_turns >= 2` 且话题有互动张力、八卦、约局、吐槽、求助或性格反差空间时，"
-    "**鼓励**选择另一位性格反差角色做简短接力捧哏（如一人起哄、一人吐槽补刀，且必须与 `primary_account` 不同）；"
-    "仅普通简单问答或只需一人确认时填 `null`；\n"
-    "   - `reply_to_msg_index`（按需引用）：**不要每轮都机械引用紧挨着的最后一条消息**。"
-    "仅当需要回溯更早消息、人类连发多条需指定回应哪一条、或跨话题插话避免歧义时才填对应整数编号（1..N）；"
-    "如果只是顺着最新一条消息自然接话且无歧义，请填 `null`。\n\n"
+    "   - `followup_account`（适度接力捧哏）：**大多数普通回合只需 1 位主讲，填 `null` 即可，切勿连续每轮都双人接力**。"
+    "仅当 `remaining_ai_turns >= 2` 且出现明显高互动张力（如重大剧情转折、多人共同参与的邀约、重磅八卦起哄）"
+    "且另一位性格反差角色有很强补刀/捧哏价值时才填写（且必须与 `primary_account` 不同）；\n"
+    "   - `reply_to_msg_index`（按需引用）：**顺着最后一条消息自然接话时直接填 `null`**。"
+    "仅当需要回溯更早消息、或人类连发多条需精准指向其中某一条时才填对应整数编号（1..N）。\n\n"
     "【输出格式（只输出 JSON，禁止 Markdown 代码块或额外解释）】\n"
     '{"decision": "ignore" | "react" | "reply", '
     '"primary_account": "候选角色 account_id 或 null", '
@@ -347,12 +346,23 @@ class DirectorArbiter:
             logger.warning("arbiter LLM call failed for room=%s: %s", room_id, exc)
             return ArbiterResult(decision="ignore", reason=f"arbiter LLM error: {exc}")
 
+        # Count consecutive trailing human messages to decide whether quoting the last message is disambiguating
+        trailing_human_count = 0
+        for msg in reversed(
+            [m for m in recent_messages if str(m.get("sender_type") or "human") != "ooc"][-15:]
+        ):
+            if str(msg.get("sender_type") or "human") == "human":
+                trailing_human_count += 1
+            else:
+                break
+
         return self._parse_llm_decision(
             raw,
             candidates=candidates,
             idx_to_event_id=idx_to_event_id,
             trigger_event_id=trigger_event_id,
             remaining_ai_turns=remaining_ai_turns,
+            trailing_human_count=trailing_human_count,
         )
 
     def _parse_llm_decision(
@@ -363,6 +373,7 @@ class DirectorArbiter:
         idx_to_event_id: dict[int, str],
         trigger_event_id: str | None,
         remaining_ai_turns: int,
+        trailing_human_count: int = 1,
     ) -> ArbiterResult:
         decision_str = str(raw.get("decision") or "ignore").strip().lower()
         reason = str(raw.get("reason") or "").strip()[:160]
@@ -382,14 +393,22 @@ class DirectorArbiter:
 
         # Resolve target event_id from 1-based message index.
         # For `react`, a target event_id is mandatory (falls back to trigger_event_id).
-        # For `reply`, `reply_to_msg_index: null` intentionally means no redundant quote bubble.
+        # For `reply`, suppress redundant quotes on a single immediately-preceding message
+        # (only quote earlier messages or disambiguate multi-message human bursts).
         target_event_id: str | None = trigger_event_id if decision_str == "react" else None
+        max_idx = max(idx_to_event_id) if idx_to_event_id else 0
         raw_idx = raw.get("reply_to_msg_index")
         if raw_idx is not None:
             try:
                 parsed_idx = int(raw_idx)
                 if parsed_idx in idx_to_event_id:
-                    target_event_id = idx_to_event_id[parsed_idx]
+                    is_redundant_latest_quote = (
+                        decision_str == "reply"
+                        and parsed_idx == max_idx
+                        and trailing_human_count <= 1
+                    )
+                    if not is_redundant_latest_quote:
+                        target_event_id = idx_to_event_id[parsed_idx]
             except (TypeError, ValueError):
                 pass
 

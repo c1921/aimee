@@ -8,6 +8,22 @@ from aimee.ipc_client import GatewayIpcClient
 from aimee.protocol import RoomReadCmd, RoomSendTextCmd, RoomTypingCmd
 
 _BUBBLE_SPLIT_RE = re.compile(r"\|\||\r?\n+")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_END_PUNCTUATION = set("，。！？；：、…,.!?;:~～")
+
+
+def _join_overflow_bubbles(parts: list[str]) -> str:
+    merged = parts[0]
+    for nxt in parts[1:]:
+        if not nxt:
+            continue
+        if merged[-1] in _END_PUNCTUATION:
+            merged = f"{merged}{nxt}" if _CJK_CHAR_RE.search(merged[-1] + nxt[0]) else f"{merged} {nxt}"
+        elif _CJK_CHAR_RE.search(merged[-1]) or _CJK_CHAR_RE.search(nxt[0]):
+            merged = f"{merged}，{nxt}"
+        else:
+            merged = f"{merged} {nxt}"
+    return merged
 
 
 def split_bubbles(raw_text: str, max_bubbles: int = 4) -> list[str]:
@@ -18,7 +34,7 @@ def split_bubbles(raw_text: str, max_bubbles: int = 4) -> list[str]:
     if len(parts) <= max_bubbles:
         return parts
     head = parts[: max_bubbles - 1]
-    tail = " ".join(parts[max_bubbles - 1 :])
+    tail = _join_overflow_bubbles(parts[max_bubbles - 1 :])
     return [*head, tail]
 
 

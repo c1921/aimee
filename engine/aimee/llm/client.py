@@ -250,11 +250,6 @@ def build_chat_messages(
         lore_lines = [f"- {item['title']}: {_expand(str(item['content']))}" for item in lore_hits]
         persona_parts.append("【世界观/背景记忆】\n" + "\n".join(lore_lines))
 
-    if ooc_directive:
-        persona_parts.append(
-            f"【导演戏外提示（自然融入剧情，不要直接提及此提示）】\n{_expand(ooc_directive)}"
-        )
-
     if not is_direct:
         group_lines = ["【群聊场景】"]
         if present_members:
@@ -278,6 +273,14 @@ def build_chat_messages(
 
     if character.post_history_instructions:
         persona_parts.append(f"【持续人设锚定】\n{_expand(character.post_history_instructions)}")
+
+    if ooc_directive:
+        persona_parts.append(
+            "【当前正在发生的客观场景事实（最高优先级，必须严格遵守，不可忽视、弱化或当作“可能发生”）】\n"
+            f"{_expand(ooc_directive)}\n"
+            "请把上述场景变化视为此刻已经真实发生、你亲眼看到或切身感受到的客观现实，"
+            "据此自然调整你的判断、计划与语气；严禁在对话中提及“导演”“设定”或“提示”字样。"
+        )
 
     persona_parts.append(_build_format_rules(is_direct=is_direct, is_followup=is_followup))
 
