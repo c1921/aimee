@@ -11,15 +11,22 @@
 - `engine/aimee/admin/control_room.py` — `ControlRoomHandler`, `ControlActions` protocol.
 - `engine/aimee/actuation/pipeline.py` — `ActuationPipeline`, `split_bubbles`.
 - `engine/aimee/actuation/voice.py` — `VoiceArtifact`, `synthesize_voice_ogg` (placeholder).
-- `engine/aimee/logging_setup.py` — `JsonTraceFormatter`, `event_id_var`, `cmd_id_var`.
+- `engine/aimee/logging_setup.py` — `JsonTraceFormatter`, `event_id_var`, `cmd_id_var` (structured JSON + optional `log_fields`).
+- `engine/aimee/llm/usage.py` — `UsageRecord`, `UsageRecorder`, `usage_context`/`get_usage_context` (attribution propagated into LLM/embedding calls; persisted by `AimeeEngine._on_usage_record`).
 - `engine/scripts/provision_accounts.py` — Tuwunel UIAA account registration & profile/avatar sync.
 
 ## 2. `AimeeEngine` Lifecycle & Concurrency Model (`main.py`)
 
 ### Startup & Reconnect
-1. `startup()`: `db.connect()` -> `embedder.initialize()` -> `db.ensure_vector_tables()` -> `identity_mapper.seed_observed()` -> `reload_personas()` -> `_backfill_memory_vectors(limit=500)`.
+1. `startup()`: `db.connect()` -> usage-retention prune (when `AIMEE_USAGE_RETENTION_DAYS > 0`) -> `embedder.initialize()` -> `db.ensure_vector_tables()` -> `identity_mapper.seed_observed()` -> `reload_personas()` -> `_backfill_memory_vectors(limit=500)`.
 2. `run_async()`: Runs `ipc.run_forever()` and `wake_gate.run_forever()` via `asyncio.gather()`; always calls `shutdown()` (`wake_gate.stop()`, `ipc.stop()`, `state_machine.shutdown()`, `embedder.close()`, `llm.close()`, `db.close()`).
 3. `on_ipc_connected()`: Clears `_hot_accounts`, sends `pool.wake(wait_ack=True)` for `@aimee-admin:<server>` (when `control_room_id` is set) and all `pinned` characters, marks them hot in DB, then calls `wake_gate.sync_schedules_and_presence_once(force_presence=True)`.
+
+### Usage Telemetry Wiring
+- `AimeeEngine.__init__` passes `on_usage=self._on_usage_record` (plus `timezone=settings.timezone`) to both `OpenAICompatibleLLMClient` and `EmbeddingProvider`, and passes `usage_retention_days=settings.usage_retention_days` to `WakeGateLoop`.
+- `_on_usage_record(record)` persists via `db.record_llm_usage(record)`; any failure is logged as a warning and swallowed so telemetry never breaks replies.
+- Startup prunes once when retention is positive (`prune_llm_usage_before(now - N days)`); `WakeGateLoop` then prunes at most once per local date on its tick (best-effort, never raises into the loop).
+- `usage_context(...)` is used to attribute calls: `_execute_character_reply` wraps lorebook/memory retrieval and the reply call with account + room + trigger `event_id`; `execute_proactive_trigger` wraps with account + room; nested `embedding_memory` scopes cover memory-query embeddings; `_backfill_memory_vectors` and `inspect_memories_cmd` set `embedding_memory` (the latter also sets the character account).
 
 ### Per-Room Safety & Concurrency Structures
 - `_room_director_locks: dict[str, asyncio.Lock]`: Serializes arbitration + actuation per room (also acquired by `execute_proactive_trigger`).
@@ -42,9 +49,13 @@
 ## 3. Control Room Commands (`admin/control_room.py`)
 
 - Accepts `/`, `//`, and `!` prefixes (normalizes Chinese quotes via `shlex.split`).
-- Commands: `help`, `inspect [@char|!room_id]`, `state <@char> [k=v ...]`, `reload [--reset-state]`, `memories`/`mem <@char> [query]`, `summarize [!room_id]`, `pause [on|off]`, `resume`, `wake <@char>`.
+- Commands: `help`, `inspect [@char|!room_id]`, `state <@char> [k=v ...]`, `reload [--reset-state]`, `memories`/`mem <@char> [query]`, `summarize [!room_id]`, `usage [today|24h|7d|30d|all] [@char|!room_id]`, `usage recent [1-20] [@char|!room_id]`, `pause [on|off]`, `resume`, `wake <@char>`.
 - Allowed `state` keys: `mood`, `location`, `activity`, `energy`, `affinity`, `trust`, `tag`/`dynamic_tag`, `notes`/`private_notes`, `target`/`user`. Numeric keys (`energy`, `affinity`, `trust`) accept absolute integers or `+N`/`-N` deltas.
 - `reload` preserves evolved states/relationships unless `--reset-state` is passed; refreshes `characters`, `lorebook_entries`, and `lorebook_vec`.
+- `usage` (`usage_report_cmd`): default window `today` (local date), alternatives `24h`/`7d`/`30d` (rolling ms windows) and `all`; scope is `@char` (account), `!room_id`, or global when omitted. `recent` mode defaults to 5 rows and clamps `1..20`; malformed/duplicate arguments return the one-line usage hint instead of running a report.
+- Aggregate report: calls/success/failure (plus `finish_reason='length'` truncations), prompt/completion/total and reasoning/visible tokens, Chat-only cache hit rate (with "reported calls" and cache-write tokens), average latency/TPS, then per-`call_type` (Chinese labels), per-model, and per-account shares (account breakdown shown only for global scope), plus Prompt composition averages over up to 500 sampled calls.
+- Recent report: one block per call with timestamp, OK/FAIL, `call_type` label, model, input/cache/output tokens (cache rate shown as `未返回` when the provider omitted cache fields), reasoning tokens, finish reason/truncation warning, elapsed ms/TPS, top-3 Prompt sections for chat/proactive rows, and credential-redacted error details for failures.
+- `!inspect` adds a one-line `今日用量` digest to the engine overview and a `【今日用量】` line to each character panel (call count, total/input/output tokens, Chat cache hit rate).
 
 ## 4. Actuation Pipeline (`actuation/pipeline.py`)
 
@@ -60,3 +71,9 @@
 
 - CLI: `cd engine && uv run python scripts/provision_accounts.py [--only ...] [--no-admin] [--sync-profile] [--dry-run]`.
 - Discovers `@aimee-admin` + all characters via `PersonaLoader`, generates deterministic 128x128 badge PNGs if avatar missing, registers via Tuwunel UIAA (`m.login.registration_token` + `m.login.dummy`), uploads avatar & sets display name, and writes `data/crypto_stores/accounts.json` without printing secrets.
+
+## 6. Structured Logging (`logging_setup.py`)
+
+- `configure_logging(level)` installs one stdout `StreamHandler` with `JsonTraceFormatter` on the root logger.
+- Each record becomes JSON with `timestamp`, `level`, `logger`, `message`, optional `event_id`/`cmd_id` (record attribute first, then the matching contextvar), and `exc_info` when present.
+- `JsonTraceFormatter` also merges a caller-supplied `extra={"log_fields": {...}}` mapping into the payload, skipping reserved keys (`timestamp`, `level`, `logger`, `message`, `exc_info`) and duplicates of `event_id`/`cmd_id`. Usage telemetry uses this to attach the `llm_usage` object without leaking API keys or message text.

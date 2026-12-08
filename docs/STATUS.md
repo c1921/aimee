@@ -1,12 +1,13 @@
 # AIMee Development Status & Known Gaps
 
-> Tier-1 context doc. Reflects verified codebase state as of commit `26f77ea` (2026-12-07). Keep updated after each milestone or feature change.
+> Tier-1 context doc. Reflects verified codebase state as of commit `ca92d41` (2026-12-08). Keep updated after each milestone or feature change.
 
 ## 1. Current Milestone Summary
 
 Phases 1–4 are implemented and covered by automated unit + end-to-end tests:
-- **Python test suite**: 34 tests across 4 files (`test_skeleton.py`, `test_phase2_rp_kernel.py`, `test_phase3_group_director.py`, `test_phase4_memory_lore_lifeloop.py`).
+- **Python test suite**: 71 tests across 5 files (`test_skeleton.py`, `test_phase2_rp_kernel.py`, `test_phase3_group_director.py`, `test_phase4_memory_lore_lifeloop.py`, `test_usage_telemetry.py`).
 - **Rust test suite**: 9 unit tests in `gateway/src/` (`dedup`, `ipc`, `matrix_client`, `pool`) running in default stub mode.
+- **Post-Phase-4 observability**: LLM/Embedding usage telemetry, SQLite `llm_usage_logs` persistence, structured `llm_usage` JSON logs, and Control Room `!usage` reporting are implemented.
 
 ## 2. Feature Matrix (Code-Verified)
 
@@ -18,6 +19,7 @@ Phases 1–4 are implemented and covered by automated unit + end-to-end tests:
 | **Control Room Ops** | Implemented | `!help`, `!inspect`, `!state` (read + absolute/`+-` delta updates), `!reload [--reset-state]`, `!memories`/`!mem` (list + hybrid search), `!summarize [!room_id]`, `!pause [on\|off]`, `!resume`, `!wake`. |
 | **Group Director** | Implemented | Deterministic DM & `@mention` routing, Stage-1 & Stage-2 post-primary LLM arbitration (`ignore`/`react`/`reply`), speaker fairness hint, optional quote suppression, `TurnGuard` (`max_consecutive_ai_turns = 2`), `((OOC))` scene binding (`🎬` ack), 2.2s human burst coalescing, human interruption cancellation, AI echo suppression. |
 | **Memory, Lore & Life-Loop** | Implemented | SQLite WAL + FTS5 trigram (+ CJK 2-char LIKE fallback) + `sqlite-vec` cosine + RRF hybrid search, `EmbeddingProvider` (OpenAI remote + `LocalHashEmbedder` fallback + auto-rebuild on signature change), dual-channel scoped lorebook with char budget, 30m `IdleSummarizer` with cross-character fan-out & ±30m promise dedup, 2h cross-room unsummarized bridge, `WakeGateLoop` (schedule/presence sync, 30m override protection, due-promise & zero-cost idle-bubble proactive DM). |
+| **LLM Usage & Cost Observability** | Implemented | Every chat, proactive, arbiter, state-reflection, idle-summary, and remote-embedding call emits a normalized `UsageRecord` (`aimee/llm/usage.py`): standardized `call_type`, multi-provider token/cache/reasoning extraction with `NULL` vs `0` semantics, prompt-section character breakdown, request id, latency/TPS. Records persist to SQLite `llm_usage_logs` (5 indexes) and log as structured `llm_usage` JSON; Control Room exposes `!usage [today\|24h\|7d\|30d\|all]`, `!usage recent [1-20]`, and today-usage digests in `!inspect`; `AIMEE_USAGE_RETENTION_DAYS` enables startup + daily WakeGate pruning. |
 | **Offline Build & Provisioning** | Implemented | WSL2/Docker offline release scripts (`scripts/build-gateway.*`), VPS deploy script (`scripts/deploy-gateway.ps1`), GitHub Actions release workflow, `engine/scripts/provision_accounts.py` (Tuwunel UIAA + avatar sync). |
 
 ## 3. Stubbed / Unimplemented Items (Do Not Assume Working)
