@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import deque
 from datetime import UTC, datetime
@@ -29,11 +30,12 @@ from aimee.llm.client import (
     format_current_time_cn,
     format_timestamp_cn,
 )
+from aimee.llm.usage import UsageRecord, usage_context
 from aimee.logging_setup import configure_logging
 from aimee.memory.db import Database
 from aimee.memory.embeddings import EmbeddingProvider
 from aimee.memory.lorebook import match_lorebook_entries, sync_lorebook_vectors
-from aimee.memory.summarizer import IdleSummarizer
+from aimee.memory.summarizer import IdleSummarizer, get_zoneinfo
 from aimee.persona.identity import IdentityMapper, resolve_character_ref
 from aimee.persona.loader import LoadedCharacter, PersonaLoader
 from aimee.persona.state_machine import PersonaStateMachine
@@ -62,6 +64,97 @@ def _parse_int_update(raw: str, current: int) -> int:
     return int(text)
 
 
+#: Chinese labels for the standardized usage ``call_type`` catalog (see aimee.llm.usage).
+_USAGE_CALL_TYPE_LABELS: dict[str, str] = {
+    "chat_dm": "私聊对话",
+    "chat_group": "群聊对话",
+    "chat_followup": "群聊追问",
+    "proactive_promise": "主动·约定提醒",
+    "proactive_idle": "主动·闲置冒泡",
+    "arbiter_stage1": "仲裁·一阶段",
+    "arbiter_stage2": "仲裁·二阶段",
+    "state_reflection": "状态反思",
+    "idle_summary": "冷场归档",
+    "embedding_probe": "向量·探活",
+    "embedding_lorebook": "向量·世界书",
+    "embedding_memory": "向量·记忆检索",
+    "embedding": "向量·其他",
+    "llm_other": "其他 LLM",
+}
+
+#: Chinese labels for the prompt-breakdown section keys emitted by the LLM client.
+_USAGE_SECTION_LABELS: dict[str, str] = {
+    "persona_core": "人设核心",
+    "state_time": "状态/时间",
+    "relationship": "关系",
+    "lorebook": "世界书",
+    "memories": "L2记忆",
+    "promises": "约定",
+    "cross_room": "跨场景",
+    "group_rules": "群聊规则",
+    "examples_and_post": "示例/锚定",
+    "ooc": "OOC",
+    "format_rules": "格式规范",
+    "proactive_directive": "主动触发",
+    "history": "L1历史",
+}
+
+_USAGE_ERROR_MAX_CHARS = 120
+
+_SK_PATTERN = re.compile(r"sk-[A-Za-z0-9_\-]{4,}")
+_BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{4,}")
+_API_KEY_PATTERN = re.compile(r"(?i)(api[_-]?key\s*[=:]\s*)\S+")
+
+
+def _format_usage_ts(ts_ms: int, timezone_name: str) -> str:
+    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=get_zoneinfo(timezone_name))
+    return dt.strftime("%m-%d %H:%M:%S")
+
+
+def _usage_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_pct(value: Any) -> str:
+    """Formats a 0..1 ratio as a one-decimal percentage, or ``-`` when unavailable."""
+    if value is None:
+        return "-"
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _sanitize_usage_error(message: str) -> str:
+    """Truncates and redacts credentials from a provider error message."""
+    text = " ".join(str(message or "").split())
+    text = _SK_PATTERN.sub("sk-***", text)
+    text = _BEARER_PATTERN.sub("Bearer ***", text)
+    text = _API_KEY_PATTERN.sub(r"\1***", text)
+    if len(text) > _USAGE_ERROR_MAX_CHARS:
+        text = f"{text[: _USAGE_ERROR_MAX_CHARS - 1]}…"
+    return text
+
+
+def _format_usage_cache(cached_tokens: Any, rate: Any) -> str:
+    """Formats a cached-token count with its hit rate, or ``未返回`` when unreported."""
+    if cached_tokens is None:
+        return "未返回"
+    cached = _usage_int(cached_tokens)
+    rate_text = "0.0%" if cached == 0 else _usage_pct(rate)
+    return f"{cached:,}({rate_text})"
+
+
+def _format_usage_tokens(value: Any) -> str:
+    """Formats an optional token count, or ``-`` when the provider omitted it."""
+    if value is None:
+        return "-"
+    return f"{_usage_int(value):,}"
+
+
 class AimeeEngine:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -83,12 +176,16 @@ class AimeeEngine:
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
             model=settings.chat_model,
+            on_usage=self._on_usage_record,
+            timezone=settings.timezone,
         )
         self.embedder = EmbeddingProvider(
             base_url=settings.effective_embedding_base_url,
             api_key=settings.effective_embedding_api_key,
             model=settings.embedding_model,
             requested_dim=settings.embedding_dim,
+            on_usage=self._on_usage_record,
+            timezone=settings.timezone,
         )
         self.arbiter = DirectorArbiter(
             llm=self.llm,
@@ -142,16 +239,33 @@ class AimeeEngine:
             proactive_min_idle_minutes=settings.proactive_min_idle_minutes,
             schedule_protect_minutes=settings.schedule_protect_minutes,
             default_timezone=settings.timezone,
+            usage_retention_days=settings.usage_retention_days,
         )
 
     async def startup(self) -> None:
         await self.db.connect()
+        if self.settings.usage_retention_days > 0:
+            cutoff_ms = int(time.time() * 1000) - self.settings.usage_retention_days * 86_400_000
+            deleted = await self.db.prune_llm_usage_before(cutoff_ms)
+            if deleted > 0:
+                logger.info(
+                    "pruned %d llm usage record(s) older than %d day(s)",
+                    deleted,
+                    self.settings.usage_retention_days,
+                )
         await self.embedder.initialize()
         await self.db.ensure_vector_tables(self.embedder.signature, self.embedder.dim)
         known_names = await self.db.get_known_sender_names()
         self.identity_mapper.seed_observed(known_names)
         await self.reload_personas()
         await self._backfill_memory_vectors()
+
+    async def _on_usage_record(self, record: UsageRecord) -> None:
+        """Persists a normalized LLM/embedding usage record; telemetry never breaks a call."""
+        try:
+            await self.db.record_llm_usage(record)
+        except Exception as exc:  # noqa: BLE001 - usage telemetry must never break normal operation
+            logger.warning("failed to persist llm usage record: %s", exc)
 
     async def _backfill_memory_vectors(self) -> int:
         if not self.db.vec_enabled:
@@ -160,7 +274,8 @@ class AimeeEngine:
         if not missing:
             return 0
         texts = [str(row["content"]) for row in missing]
-        vectors = await self.embedder.embed_texts(texts)
+        with usage_context(call_type="embedding_memory"):
+            vectors = await self.embedder.embed_texts(texts)
         written = 0
         for row, vec in zip(missing, vectors, strict=True):
             if vec is not None and await self.db.upsert_memory_embedding(int(row["id"]), vec):
@@ -261,6 +376,23 @@ class AimeeEngine:
             lines.append("以下角色卡加载失败（已跳过）：\n- " + "\n- ".join(errors))
         return "\n".join(lines)
 
+    def _format_today_usage_summary(self, summary: dict[str, Any]) -> str:
+        """Formats a one-line today-usage digest for ``!inspect`` output."""
+        totals = summary.get("totals") or {}
+        calls = _usage_int(totals.get("calls"))
+        if calls == 0:
+            return "暂无调用"
+        total = _usage_int(totals.get("total_tokens"))
+        prompt = _usage_int(totals.get("prompt_tokens"))
+        completion = _usage_int(totals.get("completion_tokens"))
+        rate = totals.get("cache_hit_rate")
+        reported = _usage_int(totals.get("cache_reported_calls"))
+        cache_str = _usage_pct(rate) if reported > 0 and rate is not None else "未返回"
+        return (
+            f"{calls} 次调用 | 总计 {total:,} tok（入 {prompt:,} / 出 {completion:,}）"
+            f"| 缓存命中：{cache_str}"
+        )
+
     async def inspect_overview(self) -> str:
         status = "PAUSED（已暂停）" if self.paused else "RUNNING（运行中）"
         lines = [
@@ -280,6 +412,10 @@ class AimeeEngine:
             lines.append(
                 f"• {char.chat_name} ({char.account_id}) — 心情：{mood}｜精力：{energy}/100｜策略：{char.pool_policy}"
             )
+        today_summary = await self.db.get_usage_summary(
+            local_date=get_local_date_str(self.settings.timezone)
+        )
+        lines.append(f"今日用量：{self._format_today_usage_summary(today_summary)}")
         return "\n".join(lines)
 
     async def _format_character_inspect(self, char: LoadedCharacter) -> str:
@@ -344,6 +480,12 @@ class AimeeEngine:
                 )
         else:
             lines.append("【关系面板】暂无互动关系记录")
+
+        char_usage = await self.db.get_usage_summary(
+            local_date=local_date,
+            account_id=char.account_id,
+        )
+        lines.append(f"【今日用量】{self._format_today_usage_summary(char_usage)}")
 
         return "\n".join(lines)
 
@@ -520,7 +662,8 @@ class AimeeEngine:
         )
         cleaned_query = query.strip()
         if cleaned_query:
-            q_vec = await self.embedder.embed_text(cleaned_query)
+            with usage_context(call_type="embedding_memory", account_id=char.account_id):
+                q_vec = await self.embedder.embed_text(cleaned_query)
             hits = await self.db.search_memories_hybrid(
                 char.account_id,
                 cleaned_query,
@@ -566,6 +709,356 @@ class AimeeEngine:
             return f"已完成房间 {room_id} 的 L2 记忆归档检查（处理房间数：{count}）。"
         count = await self.summarizer.scan_and_summarize_once()
         return f"已完成冷场房间 L2 记忆归档扫描（本次归档房间数：{count}）。"
+
+    # ------------------------------------------------------------------
+    # !usage telemetry reporting (Control Room)
+    # ------------------------------------------------------------------
+
+    async def usage_report_cmd(
+        self,
+        *,
+        window: str = "today",
+        target: str = "",
+        recent_limit: int = 0,
+        mentions: list[str] | None = None,
+    ) -> str:
+        """Builds a Chinese usage report for the Control Room (aggregate or recent detail)."""
+        cleaned_target = target.strip()
+        account_id: str | None
+        room_id: str | None
+        if cleaned_target.startswith("!"):
+            room_id = cleaned_target
+            account_id = None
+            scope_label = f"房间 {room_id}"
+        elif cleaned_target:
+            char, err = resolve_character_ref(cleaned_target, self.characters, mentions=mentions)
+            if err or char is None:
+                return err or f"未找到角色：{cleaned_target}"
+            account_id = char.account_id
+            room_id = None
+            scope_label = f"{char.chat_name} ({char.account_id})"
+        else:
+            account_id = None
+            room_id = None
+            scope_label = "全局"
+
+        if recent_limit > 0:
+            rows = await self.db.list_recent_llm_usage(
+                limit=recent_limit,
+                account_id=account_id,
+                room_id=room_id,
+            )
+            return self._format_recent_usage_report(rows=rows, scope_label=scope_label)
+
+        now_ms = int(time.time() * 1000)
+        normalized_window = window.strip().lower()
+        local_date: str | None = None
+        since_ms: int | None = None
+        if normalized_window == "24h":
+            since_ms = now_ms - 86_400_000
+            window_label = "近 24 小时"
+        elif normalized_window == "7d":
+            since_ms = now_ms - 7 * 86_400_000
+            window_label = "近 7 天"
+        elif normalized_window == "30d":
+            since_ms = now_ms - 30 * 86_400_000
+            window_label = "近 30 天"
+        elif normalized_window == "all":
+            window_label = "全部历史"
+        else:
+            local_date = get_local_date_str(self.settings.timezone)
+            window_label = f"今日 ({local_date})"
+
+        summary = await self.db.get_usage_summary(
+            since_ms=since_ms,
+            local_date=local_date,
+            account_id=account_id,
+            room_id=room_id,
+        )
+        totals = summary.get("totals") or {}
+        if _usage_int(totals.get("calls")) == 0:
+            return f"【用量统计 · {window_label} · {scope_label}】暂无调用记录。"
+        return self._format_usage_summary_report(
+            summary=summary,
+            window_label=window_label,
+            scope_label=scope_label,
+            account_id=account_id,
+        )
+
+    def _format_recent_usage_report(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        scope_label: str,
+    ) -> str:
+        if not rows:
+            return f"【最近调用明细 · {scope_label}】暂无调用记录。"
+        lines = [f"【最近调用明细 · {scope_label}】共 {len(rows)} 条"]
+        for index, row in enumerate(rows, start=1):
+            lines.extend(self._format_recent_usage_block(row, index))
+        return "\n".join(lines)
+
+    def _format_recent_usage_block(self, row: dict[str, Any], index: int) -> list[str]:
+        status = "OK" if row.get("success") else "FAIL"
+        call_type = str(row.get("call_type") or "")
+        call_label = _USAGE_CALL_TYPE_LABELS.get(call_type, call_type or "未知")
+        model = str(row.get("response_model") or row.get("request_model") or "-")
+        created_at = _usage_int(row.get("created_at"))
+        lines = [
+            (
+                f"{index}) {_format_usage_ts(created_at, self.settings.timezone)}"
+                f"｜{status}｜{call_label}｜{model}"
+            )
+        ]
+
+        prompt_tokens = row.get("prompt_tokens")
+        completion_tokens = row.get("completion_tokens")
+        cached_tokens = row.get("cached_tokens")
+        reasoning_tokens = _usage_int(row.get("reasoning_tokens"))
+        cache_rate = row.get("cache_hit_rate")
+        if cached_tokens is not None and cache_rate is None and prompt_tokens is not None:
+            prompt_int = _usage_int(prompt_tokens)
+            if prompt_int > 0:
+                cache_rate = round(min(1.0, _usage_int(cached_tokens) / prompt_int), 4)
+
+        token_parts = [
+            f"入 {_format_usage_tokens(prompt_tokens)} tok",
+            f"缓存 {_format_usage_cache(cached_tokens, cache_rate)}",
+            f"出 {_format_usage_tokens(completion_tokens)} tok",
+        ]
+        if reasoning_tokens > 0:
+            token_parts.append(f"思考 {reasoning_tokens:,} tok")
+        finish_reason = str(row.get("finish_reason") or "").strip()
+        if finish_reason:
+            truncation_hint = " ⚠️截断" if finish_reason == "length" else ""
+            token_parts.append(f"finish={finish_reason}{truncation_hint}")
+        token_parts.append(f"{_usage_int(row.get('elapsed_ms')):,} ms")
+        tokens_per_sec = row.get("tokens_per_sec")
+        if tokens_per_sec is not None:
+            try:
+                token_parts.append(f"TPS {float(tokens_per_sec):.2f}")
+            except (TypeError, ValueError):
+                pass
+        lines.append("   " + "｜".join(token_parts))
+
+        composition = self._format_recent_prompt_composition(
+            call_type, row.get("prompt_breakdown")
+        )
+        if composition:
+            lines.append(f"   {composition}")
+
+        if not row.get("success"):
+            error_parts: list[str] = []
+            http_status = row.get("http_status")
+            if http_status is not None:
+                error_parts.append(f"HTTP {_usage_int(http_status)}")
+            error_type = str(row.get("error_type") or "").strip()
+            if error_type:
+                error_parts.append(error_type)
+            error_message = _sanitize_usage_error(str(row.get("error_message") or ""))
+            if error_message:
+                error_parts.append(error_message)
+            if error_parts:
+                lines.append("   " + "｜".join(error_parts))
+        return lines
+
+    @staticmethod
+    def _format_recent_prompt_composition(
+        call_type: str,
+        breakdown: Any,
+    ) -> str | None:
+        """Returns a one-line top-3 prompt composition digest for chat/proactive calls."""
+        if not call_type.startswith(("chat_", "proactive_")):
+            return None
+        if not isinstance(breakdown, dict):
+            return None
+        sections = breakdown.get("sections")
+        if not isinstance(sections, dict) or not sections:
+            return None
+
+        candidates: dict[str, int] = {}
+        for key, value in sections.items():
+            chars = _usage_int(value)
+            if chars > 0:
+                candidates[str(key)] = chars
+        history_chars = _usage_int(breakdown.get("history_chars"))
+        if history_chars > 0:
+            candidates["history"] = history_chars
+        if not candidates:
+            return None
+
+        total_chars = _usage_int(breakdown.get("total_chars")) or sum(candidates.values())
+        if total_chars <= 0:
+            return None
+        ranked = sorted(candidates.items(), key=lambda item: item[1], reverse=True)[:3]
+        segments = " / ".join(
+            f"{_USAGE_SECTION_LABELS.get(key, key)} {chars * 100 / total_chars:.0f}%"
+            for key, chars in ranked
+        )
+        return f"Prompt {total_chars:,} 字：{segments}"
+
+    def _format_usage_summary_report(
+        self,
+        *,
+        summary: dict[str, Any],
+        window_label: str,
+        scope_label: str,
+        account_id: str | None,
+    ) -> str:
+        totals = summary.get("totals") or {}
+        calls = _usage_int(totals.get("calls"))
+        success_calls = _usage_int(totals.get("success_calls"))
+        failed_calls = _usage_int(totals.get("failed_calls"))
+        truncated_calls = _usage_int(totals.get("truncated_calls"))
+        total_tokens = _usage_int(totals.get("total_tokens"))
+        prompt_tokens = _usage_int(totals.get("prompt_tokens"))
+        completion_tokens = _usage_int(totals.get("completion_tokens"))
+        reasoning_tokens = _usage_int(totals.get("reasoning_tokens"))
+        visible_completion_tokens = _usage_int(totals.get("visible_completion_tokens"))
+        cached_tokens = _usage_int(totals.get("cached_tokens"))
+        cache_creation_tokens = _usage_int(totals.get("cache_creation_tokens"))
+        cache_reported_calls = _usage_int(totals.get("cache_reported_calls"))
+        cache_reported_prompt_tokens = _usage_int(totals.get("cache_reported_prompt_tokens"))
+        cache_hit_rate = totals.get("cache_hit_rate")
+
+        calls_line = f"总调用：{calls:,} 次（成功 {success_calls:,} / 失败 {failed_calls:,}"
+        if truncated_calls > 0:
+            calls_line += f"，截断(length): {truncated_calls:,}"
+        calls_line += "）"
+
+        tokens_line = (
+            f"Token：总计 {total_tokens:,} tok"
+            f"（入 {prompt_tokens:,} / 出 {completion_tokens:,}"
+        )
+        if reasoning_tokens > 0:
+            tokens_line += f"，思考 {reasoning_tokens:,} / 常规 {visible_completion_tokens:,}"
+        tokens_line += "）"
+
+        if cache_reported_calls <= 0 or cache_hit_rate is None:
+            cache_line = "聊天缓存命中率：未返回"
+        else:
+            cache_line = (
+                f"聊天缓存命中率：{_usage_pct(cache_hit_rate)} "
+                f"({cached_tokens:,}/{cache_reported_prompt_tokens:,}，"
+                f"{cache_reported_calls}次上报)"
+            )
+        if cache_creation_tokens > 0:
+            cache_line += f"｜缓存写入 {cache_creation_tokens:,} tok"
+
+        avg_elapsed_ms = float(totals.get("avg_elapsed_ms") or 0.0)
+        avg_tokens_per_sec = totals.get("avg_tokens_per_sec")
+        if avg_tokens_per_sec is None:
+            performance_line = f"平均耗时：{avg_elapsed_ms:,.0f} ms｜平均 TPS：未返回"
+        else:
+            try:
+                performance_line = (
+                    f"平均耗时：{avg_elapsed_ms:,.0f} ms"
+                    f"｜平均 TPS：{float(avg_tokens_per_sec):.2f}"
+                )
+            except (TypeError, ValueError):
+                performance_line = f"平均耗时：{avg_elapsed_ms:,.0f} ms｜平均 TPS：未返回"
+
+        lines = [
+            f"【用量统计 · {window_label} · {scope_label}】",
+            calls_line,
+            tokens_line,
+            cache_line,
+            performance_line,
+        ]
+
+        by_call_type = summary.get("by_call_type") or []
+        if by_call_type:
+            lines.append("")
+            lines.append("【按用途构成】")
+            for item in by_call_type:
+                call_type = str(item.get("call_type") or "")
+                label = _USAGE_CALL_TYPE_LABELS.get(call_type, call_type or "未知")
+                segment = (
+                    f"• {label}（{call_type or 'unknown'}）："
+                    f"{_usage_int(item.get('calls')):,} 次"
+                    f"｜{_usage_int(item.get('total_tokens')):,} tok"
+                    f" ({_usage_pct(item.get('share'))})"
+                )
+                if (
+                    _usage_int(item.get("cache_reported_calls")) > 0
+                    and item.get("cache_hit_rate") is not None
+                ):
+                    segment += f"｜缓存 {_usage_pct(item.get('cache_hit_rate'))}"
+                lines.append(segment)
+
+        by_model = summary.get("by_model") or []
+        if by_model:
+            lines.append("")
+            lines.append("【按模型构成】")
+            for item in by_model:
+                model_name = str(item.get("model") or "-")
+                segment = (
+                    f"• {model_name}："
+                    f"{_usage_int(item.get('calls')):,} 次"
+                    f"｜{_usage_int(item.get('total_tokens')):,} tok"
+                    f" ({_usage_pct(item.get('share'))})"
+                )
+                if (
+                    _usage_int(item.get("cache_reported_calls")) > 0
+                    and item.get("cache_hit_rate") is not None
+                ):
+                    segment += f"｜缓存 {_usage_pct(item.get('cache_hit_rate'))}"
+                lines.append(segment)
+
+        by_account = summary.get("by_account") or []
+        if account_id is None and by_account:
+            lines.append("")
+            lines.append("【按角色构成】")
+            for item in by_account:
+                acc = str(item.get("account_id") or "")
+                char = self.characters.get(acc)
+                display = char.chat_name if char is not None else self.identity_mapper.resolve_name(acc)
+                lines.append(
+                    f"• {display} ({acc})：{_usage_int(item.get('total_tokens')):,} tok"
+                    f" ({_usage_pct(item.get('share'))})｜{_usage_int(item.get('calls')):,} 次"
+                )
+
+        composition = summary.get("prompt_composition") or {}
+        sample_count = _usage_int(composition.get("sample_count"))
+        if sample_count > 0:
+            lines.append("")
+            lines.append("【主对话 Prompt 平均构成】")
+            avg_total = float(composition.get("avg_total_chars") or 0.0)
+            avg_system = float(composition.get("avg_system_chars") or 0.0)
+            avg_history = float(composition.get("avg_history_chars") or 0.0)
+            lines.append(
+                f"样本 {sample_count:,} 次｜平均 {avg_total:,.0f} 字"
+                f"（系统 {avg_system:,.0f} + 历史 {avg_history:,.0f}）"
+            )
+            sections = composition.get("sections") or {}
+            ranked_sections: list[tuple[str, float, float]] = []
+            if isinstance(sections, dict):
+                for key, entry in sections.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    avg_chars = float(entry.get("avg_chars") or 0.0)
+                    if avg_chars <= 0:
+                        continue
+                    ranked_sections.append(
+                        (str(key), avg_chars, float(entry.get("share") or 0.0))
+                    )
+            ranked_sections.sort(key=lambda item: item[1], reverse=True)
+            for key, avg_chars, share in ranked_sections:
+                label = _USAGE_SECTION_LABELS.get(key, key)
+                lines.append(f"• {label}：{avg_chars:,.0f} 字 ({_usage_pct(share)})")
+
+            avg_counts = composition.get("avg_counts") or {}
+            if isinstance(avg_counts, dict) and avg_counts:
+                lines.append(
+                    "平均条目："
+                    f"L1轮数 {float(avg_counts.get('l1_turns') or 0.0):.1f}"
+                    f"｜世界书 {float(avg_counts.get('lorebook') or 0.0):.1f}"
+                    f"｜L2记忆 {float(avg_counts.get('memories') or 0.0):.1f}"
+                    f"｜约定 {float(avg_counts.get('promises') or 0.0):.1f}"
+                    f"｜跨场景 {float(avg_counts.get('cross_room') or 0.0):.1f}"
+                )
+
+        return "\n".join(lines)
 
     def _pick_control_reply_account(self, visible_to: list[str]) -> str | None:
         if not visible_to:
@@ -670,106 +1163,120 @@ class AimeeEngine:
         ]
         recent_context = "\n".join(recent_non_ooc_texts[-3:])
 
-        lore_hits = await match_lorebook_entries(
-            self.db,
-            sanitized_trigger_body,
-            recent_context=recent_context,
-            embedder=self.embedder,
-            scope=room_id,
-            character_id=char.account_id,
-            limit=self.settings.lorebook_top_k,
-            max_chars=self.settings.lorebook_max_chars,
-        )
-        logger.debug("matched %d lorebook entries for reply (%s)", len(lore_hits), char.account_id)
-
-        mem_query = sanitized_trigger_body or recent_context
-        mem_query_vec = (
-            await self.embedder.embed_text(f"{sanitized_trigger_body}\n{recent_context}".strip()[:400])
-            if mem_query
-            else None
-        )
-        mem_scopes = ["shared", "dm"] if is_direct else ["shared"]
-        recalled_memories = await self.db.search_memories_hybrid(
-            char.account_id,
-            mem_query,
-            query_embedding=mem_query_vec,
-            limit=self.settings.memory_top_k,
-            scopes=mem_scopes,
-        )
-        active_promises = await self.db.get_active_promises(
-            char.account_id,
-            target_user_id=speaker_id if is_direct else None,
-            limit=5,
-        )
-        active_promise_ids = {int(p["id"]) for p in active_promises}
-        recalled_memories = [
-            m for m in recalled_memories if int(m["id"]) not in active_promise_ids
-        ]
-
-        bridge_since_ms = int(time.time() * 1000) - 2 * 3600 * 1000
-        raw_cross_snippets = await self.db.get_recent_cross_room_snippets(
-            char.account_id,
-            exclude_room_id=room_id,
-            since_ms=bridge_since_ms,
-            limit=6,
-        )
-        cross_room_snippets = self.identity_mapper.sanitize_messages(raw_cross_snippets)
-
-        scene_ctx = json.loads(room.get("scene_context_json") or "{}")
-        ooc_directive = self.identity_mapper.sanitize_text(
-            str(scene_ctx.get("ooc_directive") or "")
-        )
-
-        focus_quote = ""
-        if not is_direct and reply_to_event_id:
-            for msg in reversed(sanitized_history):
-                if str(msg.get("event_id") or "") == reply_to_event_id:
-                    q_sender = str(msg.get("sender_name") or "对方").strip()
-                    q_content = str(msg.get("content") or "").strip()
-                    if q_content:
-                        snippet = q_content if len(q_content) <= 40 else f"{q_content[:39]}…"
-                        focus_quote = f"{q_sender}: {snippet}"
-                    break
-
-        # Send early m.read in group rooms right after arbitration so users get faster feedback
-        early_read_sent = False
-        if not is_direct and trigger_event_id:
-            try:
-                await self.ipc.send_command(
-                    RoomReadCmd(
-                        account_id=char.account_id,
-                        room_id=room_id,
-                        event_id=trigger_event_id,
-                    )
-                )
-                early_read_sent = True
-            except (RuntimeError, TimeoutError, OSError) as exc:
-                logger.debug("early m.read failed for %s in %s: %s", char.account_id, room_id, exc)
-
-        current_time_str = format_current_time_cn(self.settings.timezone)
-        try:
-            raw_reply = await self.llm.generate_reply(
-                character=char,
-                state=state,
-                recent_messages=sanitized_history,
-                lore_hits=lore_hits,
-                memories=recalled_memories,
-                active_promises=active_promises,
-                cross_room_snippets=cross_room_snippets,
-                ooc_directive=ooc_directive,
-                relationship=relationship,
-                active_speaker_name=speaker_name,
-                max_turns=self.settings.l1_max_turns,
-                is_direct=is_direct,
-                present_members=None if is_direct else present_members,
-                is_followup=is_followup,
-                current_time_str=current_time_str,
-                focus_quote=focus_quote,
-                timezone_name=self.settings.timezone,
+        with usage_context(
+            account_id=char.account_id,
+            room_id=room_id,
+            event_id=trigger_event_id,
+        ):
+            lore_hits = await match_lorebook_entries(
+                self.db,
+                sanitized_trigger_body,
+                recent_context=recent_context,
+                embedder=self.embedder,
+                scope=room_id,
+                character_id=char.account_id,
+                limit=self.settings.lorebook_top_k,
+                max_chars=self.settings.lorebook_max_chars,
             )
-        except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-            logger.error("LLM reply generation failed for %s: %s", char.account_id, exc)
-            return []
+            logger.debug(
+                "matched %d lorebook entries for reply (%s)", len(lore_hits), char.account_id
+            )
+
+            mem_query = sanitized_trigger_body or recent_context
+            with usage_context(call_type="embedding_memory"):
+                mem_query_vec = (
+                    await self.embedder.embed_text(
+                        f"{sanitized_trigger_body}\n{recent_context}".strip()[:400]
+                    )
+                    if mem_query
+                    else None
+                )
+            mem_scopes = ["shared", "dm"] if is_direct else ["shared"]
+            recalled_memories = await self.db.search_memories_hybrid(
+                char.account_id,
+                mem_query,
+                query_embedding=mem_query_vec,
+                limit=self.settings.memory_top_k,
+                scopes=mem_scopes,
+            )
+            active_promises = await self.db.get_active_promises(
+                char.account_id,
+                target_user_id=speaker_id if is_direct else None,
+                limit=5,
+            )
+            active_promise_ids = {int(p["id"]) for p in active_promises}
+            recalled_memories = [
+                m for m in recalled_memories if int(m["id"]) not in active_promise_ids
+            ]
+
+            bridge_since_ms = int(time.time() * 1000) - 2 * 3600 * 1000
+            raw_cross_snippets = await self.db.get_recent_cross_room_snippets(
+                char.account_id,
+                exclude_room_id=room_id,
+                since_ms=bridge_since_ms,
+                limit=6,
+            )
+            cross_room_snippets = self.identity_mapper.sanitize_messages(raw_cross_snippets)
+
+            scene_ctx = json.loads(room.get("scene_context_json") or "{}")
+            ooc_directive = self.identity_mapper.sanitize_text(
+                str(scene_ctx.get("ooc_directive") or "")
+            )
+
+            focus_quote = ""
+            if not is_direct and reply_to_event_id:
+                for msg in reversed(sanitized_history):
+                    if str(msg.get("event_id") or "") == reply_to_event_id:
+                        q_sender = str(msg.get("sender_name") or "对方").strip()
+                        q_content = str(msg.get("content") or "").strip()
+                        if q_content:
+                            snippet = (
+                                q_content if len(q_content) <= 40 else f"{q_content[:39]}…"
+                            )
+                            focus_quote = f"{q_sender}: {snippet}"
+                        break
+
+            # Send early m.read in group rooms right after arbitration so users get faster feedback
+            early_read_sent = False
+            if not is_direct and trigger_event_id:
+                try:
+                    await self.ipc.send_command(
+                        RoomReadCmd(
+                            account_id=char.account_id,
+                            room_id=room_id,
+                            event_id=trigger_event_id,
+                        )
+                    )
+                    early_read_sent = True
+                except (RuntimeError, TimeoutError, OSError) as exc:
+                    logger.debug(
+                        "early m.read failed for %s in %s: %s", char.account_id, room_id, exc
+                    )
+
+            current_time_str = format_current_time_cn(self.settings.timezone)
+            try:
+                raw_reply = await self.llm.generate_reply(
+                    character=char,
+                    state=state,
+                    recent_messages=sanitized_history,
+                    lore_hits=lore_hits,
+                    memories=recalled_memories,
+                    active_promises=active_promises,
+                    cross_room_snippets=cross_room_snippets,
+                    ooc_directive=ooc_directive,
+                    relationship=relationship,
+                    active_speaker_name=speaker_name,
+                    max_turns=self.settings.l1_max_turns,
+                    is_direct=is_direct,
+                    present_members=None if is_direct else present_members,
+                    is_followup=is_followup,
+                    current_time_str=current_time_str,
+                    focus_quote=focus_quote,
+                    timezone_name=self.settings.timezone,
+                )
+            except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                logger.error("LLM reply generation failed for %s: %s", char.account_id, exc)
+                return []
 
         active_key = (room_id, char.account_id)
         self._active_ai_senders.add(active_key)
@@ -864,62 +1371,67 @@ class AimeeEngine:
             raw_history = await self.db.get_recent_messages(trigger.room_id, limit=20)
             sanitized_history = self.identity_mapper.sanitize_messages(raw_history)
 
-            query_seed = (
-                promise_content
-                or (
-                    f"{state['location']} {state['activity']}"
-                    if state
-                    else f"{char.default_location} {char.default_activity}"
+            with usage_context(
+                account_id=char.account_id,
+                room_id=trigger.room_id,
+            ):
+                query_seed = (
+                    promise_content
+                    or (
+                        f"{state['location']} {state['activity']}"
+                        if state
+                        else f"{char.default_location} {char.default_activity}"
+                    )
                 )
-            )
-            q_vec = await self.embedder.embed_text(query_seed) if query_seed else None
-            recalled_memories = await self.db.search_memories_hybrid(
-                char.account_id,
-                query_seed,
-                query_embedding=q_vec,
-                limit=self.settings.memory_top_k,
-                scopes=["shared", "dm"],
-            )
-            lore_hits = await match_lorebook_entries(
-                self.db,
-                query_seed,
-                embedder=self.embedder,
-                scope=trigger.room_id,
-                character_id=char.account_id,
-                limit=self.settings.lorebook_top_k,
-                max_chars=self.settings.lorebook_max_chars,
-            )
-            active_promises = await self.db.get_active_promises(
-                char.account_id,
-                target_user_id=target_uid or None,
-                limit=5,
-            )
-
-            current_time_str = format_current_time_cn(tz_name)
-            try:
-                raw_reply = await self.llm.generate_proactive_message(
-                    character=char,
-                    state=state,
-                    recent_messages=sanitized_history,
-                    trigger_kind=trigger.kind,
-                    promise_content=promise_content,
-                    promise_due_str=promise_due_str,
-                    lore_hits=lore_hits,
-                    memories=recalled_memories,
-                    active_promises=active_promises,
-                    relationship=relationship,
-                    active_speaker_name=speaker_name,
-                    current_time_str=current_time_str,
-                    timezone_name=tz_name,
-                )
-            except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-                logger.error(
-                    "proactive LLM generation failed for %s (%s): %s",
+                with usage_context(call_type="embedding_memory"):
+                    q_vec = await self.embedder.embed_text(query_seed) if query_seed else None
+                recalled_memories = await self.db.search_memories_hybrid(
                     char.account_id,
-                    trigger.kind,
-                    exc,
+                    query_seed,
+                    query_embedding=q_vec,
+                    limit=self.settings.memory_top_k,
+                    scopes=["shared", "dm"],
                 )
-                return False
+                lore_hits = await match_lorebook_entries(
+                    self.db,
+                    query_seed,
+                    embedder=self.embedder,
+                    scope=trigger.room_id,
+                    character_id=char.account_id,
+                    limit=self.settings.lorebook_top_k,
+                    max_chars=self.settings.lorebook_max_chars,
+                )
+                active_promises = await self.db.get_active_promises(
+                    char.account_id,
+                    target_user_id=target_uid or None,
+                    limit=5,
+                )
+
+                current_time_str = format_current_time_cn(tz_name)
+                try:
+                    raw_reply = await self.llm.generate_proactive_message(
+                        character=char,
+                        state=state,
+                        recent_messages=sanitized_history,
+                        trigger_kind=trigger.kind,
+                        promise_content=promise_content,
+                        promise_due_str=promise_due_str,
+                        lore_hits=lore_hits,
+                        memories=recalled_memories,
+                        active_promises=active_promises,
+                        relationship=relationship,
+                        active_speaker_name=speaker_name,
+                        current_time_str=current_time_str,
+                        timezone_name=tz_name,
+                    )
+                except (RuntimeError, httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                    logger.error(
+                        "proactive LLM generation failed for %s (%s): %s",
+                        char.account_id,
+                        trigger.kind,
+                        exc,
+                    )
+                    return False
 
             active_key = (trigger.room_id, char.account_id)
             self._active_ai_senders.add(active_key)
