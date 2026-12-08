@@ -51,7 +51,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/gateway/target
         run: |
-          if [ "${{ inputs.enable_matrix }}" = "true" ]; then
+          if [ "${{ inputs.enable_matrix }}" != "false" ]; then
             ./scripts/build-gateway.sh --matrix
           else
             ./scripts/build-gateway.sh
