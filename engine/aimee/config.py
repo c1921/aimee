@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     timezone: str = Field(default="Asia/Shanghai", alias="AIMEE_TIMEZONE")
 
     log_level: str = Field(default="INFO", alias="AIMEE_LOG_LEVEL")
+    usage_retention_days: int = Field(default=0, alias="AIMEE_USAGE_RETENTION_DAYS")
 
     @model_validator(mode="after")
     def _resolve_relative_paths(self) -> Settings:
