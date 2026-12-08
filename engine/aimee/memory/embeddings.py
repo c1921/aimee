@@ -5,9 +5,20 @@ import logging
 import math
 import re
 import struct
+import time
 from typing import Protocol, runtime_checkable
 
 import httpx
+
+from aimee.llm.usage import (
+    UsageRecord,
+    UsageRecorder,
+    extract_request_id,
+    extract_usage_metrics,
+    get_usage_context,
+    local_date_from_ms,
+    usage_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,11 +155,15 @@ class OpenAIEmbeddingClient:
         model: str,
         requested_dim: int = 0,
         timeout_s: float = 15.0,
+        on_usage: UsageRecorder | None = None,
+        timezone: str = "Asia/Shanghai",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model.strip()
         self.requested_dim = max(0, int(requested_dim))
+        self.on_usage = on_usage
+        self.timezone = timezone
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={
@@ -161,7 +176,25 @@ class OpenAIEmbeddingClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _emit_usage(self, record: UsageRecord) -> None:
+        """Logs a usage record and safely forwards it to the optional recorder callback."""
+        log_fields = {"log_fields": {"llm_usage": record.to_log_dict()}}
+        if record.success:
+            logger.info(record.format_log_summary(), extra=log_fields)
+        else:
+            logger.warning(record.format_log_summary(), extra=log_fields)
+        if self.on_usage is not None:
+            try:
+                await self.on_usage(record)
+            except Exception as exc:  # noqa: BLE001 - telemetry must never break business calls
+                logger.warning("usage recorder callback failed: %s", exc)
+
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        ctx = get_usage_context()
+        call_type = ctx.call_type or "embedding"
+        input_chars = sum(len(t) for t in texts)
+        prompt_breakdown = {"batch_size": len(texts), "total_chars": input_chars}
+
         payload: dict[str, object] = {
             "model": self.model,
             "input": texts,
@@ -169,22 +202,99 @@ class OpenAIEmbeddingClient:
         if self.requested_dim > 0:
             payload["dimensions"] = self.requested_dim
 
-        resp = await self._client.post("/embeddings", json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        data = body.get("data")
-        if not isinstance(data, list) or len(data) != len(texts):
-            raise ValueError("unexpected /embeddings response shape")
+        started = time.monotonic()
+        status: int | None = None
+        request_id = ""
+        response_model = ""
+        try:
+            resp = await self._client.post("/embeddings", json=payload)
+            status = resp.status_code
+            resp.raise_for_status()
+            body = resp.json()
+            request_id = extract_request_id(body, resp.headers)
+            response_model = str(body.get("model") or "")
+            metrics = extract_usage_metrics(body.get("usage"))
+            data = body.get("data")
+            if not isinstance(data, list) or len(data) != len(texts):
+                raise ValueError("unexpected /embeddings response shape")
 
-        # OpenAI-compatible APIs return `index` on each item; preserve input order.
-        ordered = sorted(data, key=lambda item: int(item.get("index", 0)))
-        vectors: list[list[float]] = []
-        for item in ordered:
-            raw_vec = item.get("embedding")
-            if not isinstance(raw_vec, list) or not raw_vec:
-                raise ValueError("empty embedding vector returned")
-            vectors.append(l2_normalize([float(x) for x in raw_vec]))
-        return vectors
+            # OpenAI-compatible APIs return `index` on each item; preserve input order.
+            ordered = sorted(data, key=lambda item: int(item.get("index", 0)))
+            vectors: list[list[float]] = []
+            for item in ordered:
+                raw_vec = item.get("embedding")
+                if not isinstance(raw_vec, list) or not raw_vec:
+                    raise ValueError("empty embedding vector returned")
+                vectors.append(l2_normalize([float(x) for x in raw_vec]))
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            now_ms = int(time.time() * 1000)
+            await self._emit_usage(
+                UsageRecord(
+                    created_at=now_ms,
+                    local_date=local_date_from_ms(now_ms, self.timezone),
+                    call_type=call_type,
+                    endpoint_kind="embeddings",
+                    account_id=ctx.account_id or "",
+                    room_id=ctx.room_id or "",
+                    event_id=ctx.event_id or "",
+                    request_id=request_id,
+                    request_model=self.model,
+                    response_model=response_model,
+                    success=True,
+                    http_status=resp.status_code,
+                    attempts=1,
+                    elapsed_ms=elapsed_ms,
+                    input_messages_count=len(texts),
+                    input_chars=input_chars,
+                    output_chars=0,
+                    prompt_tokens=metrics.prompt_tokens,
+                    completion_tokens=metrics.completion_tokens,
+                    total_tokens=metrics.total_tokens,
+                    cached_tokens=metrics.cached_tokens,
+                    cache_creation_tokens=metrics.cache_creation_tokens,
+                    cache_miss_tokens=metrics.cache_miss_tokens,
+                    cache_hit_rate=metrics.cache_hit_rate,
+                    reasoning_tokens=metrics.reasoning_tokens,
+                    visible_completion_tokens=metrics.visible_completion_tokens,
+                    prompt_breakdown=prompt_breakdown,
+                    raw_usage=metrics.raw_usage,
+                )
+            )
+            return vectors
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            now_ms = int(time.time() * 1000)
+            status_code = status
+            if isinstance(exc, httpx.HTTPStatusError):
+                status_code = exc.response.status_code
+                request_id = request_id or extract_request_id(None, exc.response.headers)
+            error_message = str(exc)[:300]
+            if self.api_key:
+                error_message = error_message.replace(self.api_key, "***")
+            await self._emit_usage(
+                UsageRecord(
+                    created_at=now_ms,
+                    local_date=local_date_from_ms(now_ms, self.timezone),
+                    call_type=call_type,
+                    endpoint_kind="embeddings",
+                    account_id=ctx.account_id or "",
+                    room_id=ctx.room_id or "",
+                    event_id=ctx.event_id or "",
+                    request_id=request_id,
+                    request_model=self.model,
+                    response_model=response_model,
+                    success=False,
+                    http_status=status_code,
+                    attempts=1,
+                    elapsed_ms=elapsed_ms,
+                    input_messages_count=len(texts),
+                    input_chars=input_chars,
+                    prompt_breakdown=prompt_breakdown,
+                    error_type=type(exc).__name__,
+                    error_message=error_message,
+                )
+            )
+            raise
 
 
 class EmbeddingProvider:
@@ -198,6 +308,8 @@ class EmbeddingProvider:
         model: str = "",
         requested_dim: int = 0,
         local_dim: int = 256,
+        on_usage: UsageRecorder | None = None,
+        timezone: str = "Asia/Shanghai",
     ) -> None:
         self._base_url = base_url.strip()
         self._api_key = api_key.strip()
@@ -215,6 +327,8 @@ class EmbeddingProvider:
                 api_key=self._api_key,
                 model=self._model,
                 requested_dim=self._requested_dim,
+                on_usage=on_usage,
+                timezone=timezone,
             )
 
     @property
@@ -242,7 +356,8 @@ class EmbeddingProvider:
             return
 
         try:
-            probe = await self._remote.embed_texts(["ping"])
+            with usage_context(call_type="embedding_probe"):
+                probe = await self._remote.embed_texts(["ping"])
             self._dim = len(probe[0])
             self._use_remote = True
             logger.info("embedding provider initialized in remote mode (%s)", self.signature)
