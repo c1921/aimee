@@ -33,6 +33,14 @@ class ControlActions(Protocol):
         mentions: list[str] | None = None,
     ) -> str: ...
     async def summarize_now_cmd(self, room_id: str | None = None) -> str: ...
+    async def usage_report_cmd(
+        self,
+        *,
+        window: str = "today",
+        target: str = "",
+        recent_limit: int = 0,
+        mentions: list[str] | None = None,
+    ) -> str: ...
 
 
 @dataclass(slots=True)
@@ -52,6 +60,8 @@ _HELP_TEXT = (
     "• !reload [--reset-state] — 热重载角色卡与世界书（默认保留已演化状态）\n"
     "• !memories @luna [关键词] — 查看角色 L2 记忆与约定，或测试混合检索（别名 !mem）\n"
     "• !summarize [!room_id] — 手动触发冷场房间 L2 记忆压缩\n"
+    "• !usage [today|24h|7d|30d|all] [@luna|!room_id] — 查看 LLM/Embedding 用量、缓存命中率与 Prompt 构成\n"
+    "• !usage recent [N] [@luna|!room_id] — 查看最近 N 次（默认 5，上限 20）单笔调用明细\n"
     "• !pause [on|off] — 暂停或恢复引擎自动回复\n"
     "• !resume — 恢复引擎自动回复\n"
     "• !wake @luna — 手动唤醒角色至网关热池\n"
@@ -72,6 +82,12 @@ _ALLOWED_STATE_KEYS = {
     "target",
     "user",
 }
+
+_USAGE_WINDOWS = {"today", "24h", "7d", "30d", "all"}
+_USAGE_HELP = (
+    "Usage: !usage [today|24h|7d|30d|all] [@char|!room_id] "
+    "或 !usage recent [1-20] [@char|!room_id]"
+)
 
 
 def _tokenize_command(text: str) -> list[str]:
@@ -224,10 +240,54 @@ class ControlRoomHandler:
             report = await actions.summarize_now_cmd(room_id=room_id)
             return CommandResult(handled=True, reply_text=report)
 
+        if cmd == "/usage":
+            window = "today"
+            window_seen = False
+            recent_mode = bool(args) and args[0].lower() == "recent"
+            recent_limit = 5 if recent_mode else 0
+            count: int | None = None
+            target_tokens: list[str] = []
+            rest = args[1:] if recent_mode else args
+
+            for token in rest:
+                lowered = token.lower()
+                if lowered == "recent":
+                    return CommandResult(handled=True, reply_text=_USAGE_HELP)
+                if lowered in _USAGE_WINDOWS:
+                    if recent_mode or window_seen:
+                        return CommandResult(handled=True, reply_text=_USAGE_HELP)
+                    window_seen = True
+                    window = lowered
+                    continue
+                is_integer = token.isdigit() or (
+                    token.startswith(("-", "+")) and token[1:].isdigit()
+                )
+                if is_integer:
+                    if not recent_mode or count is not None:
+                        return CommandResult(handled=True, reply_text=_USAGE_HELP)
+                    count = int(token)
+                    if count <= 0:
+                        return CommandResult(handled=True, reply_text=_USAGE_HELP)
+                    continue
+                if token.startswith(("-", "/")):
+                    return CommandResult(handled=True, reply_text=_USAGE_HELP)
+                target_tokens.append(token)
+
+            if count is not None:
+                recent_limit = min(20, count)
+            target = " ".join(target_tokens).rstrip(":：").strip()
+            report = await actions.usage_report_cmd(
+                window=window,
+                target=target,
+                recent_limit=recent_limit,
+                mentions=mentions,
+            )
+            return CommandResult(handled=True, reply_text=report)
+
         return CommandResult(
             handled=True,
             reply_text=(
                 "Unknown command. Supported: "
-                "/inspect, /state, /memories, /summarize, /reload, /pause, /resume, /wake, /help"
+                "/inspect, /state, /memories, /summarize, /usage, /reload, /pause, /resume, /wake, /help"
             ),
         )

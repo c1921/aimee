@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from aimee.llm.client import OpenAICompatibleLLMClient
+from aimee.llm.usage import usage_context
 
 logger = logging.getLogger(__name__)
 
@@ -417,12 +418,17 @@ class DirectorArbiter:
         )
 
         try:
-            raw = await self.llm.complete_json(
-                prompt_messages,
-                model=self.arbiter_model or None,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
+            with usage_context(
+                call_type="arbiter_stage1",
+                room_id=room_id,
+                event_id=trigger_event_id or "",
+            ):
+                raw = await self.llm.complete_json(
+                    prompt_messages,
+                    model=self.arbiter_model or None,
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                )
         except (RuntimeError, httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
             logger.warning("arbiter LLM call failed for room=%s: %s", room_id, exc)
             return ArbiterResult(decision="ignore", reason=f"arbiter LLM error: {exc}")
@@ -477,12 +483,17 @@ class DirectorArbiter:
         )
 
         try:
-            raw = await self.llm.complete_json(
-                prompt_messages,
-                model=self.arbiter_model or None,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
+            with usage_context(
+                call_type="arbiter_stage2",
+                room_id=room_id,
+                event_id=default_target_event_id or "",
+            ):
+                raw = await self.llm.complete_json(
+                    prompt_messages,
+                    model=self.arbiter_model or None,
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                )
         except (RuntimeError, httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
             logger.warning("followup arbiter LLM call failed for room=%s: %s", room_id, exc)
             return ArbiterResult(decision="ignore", reason=f"followup arbiter LLM error: {exc}")

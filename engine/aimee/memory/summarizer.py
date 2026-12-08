@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from aimee.llm.client import OpenAICompatibleLLMClient
+from aimee.llm.usage import usage_context
 from aimee.memory.db import Database
 from aimee.memory.embeddings import Embedder
 from aimee.persona.identity import IdentityMapper
@@ -410,15 +411,16 @@ class IdleSummarizer:
         )
 
         try:
-            raw_json = await self.llm.complete_json(
-                [
-                    {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                model=self.summary_model or None,
-                temperature=0.2,
-                max_tokens=2400,
-            )
+            with usage_context(call_type="idle_summary", room_id=room_id):
+                raw_json = await self.llm.complete_json(
+                    [
+                        {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=self.summary_model or None,
+                    temperature=0.2,
+                    max_tokens=2400,
+                )
             extracted = SummaryExtractionOutput.model_validate(raw_json)
         except (RuntimeError, httpx.HTTPError, ValueError, KeyError, ValidationError) as exc:
             logger.warning("idle summary LLM extraction failed for room %s: %s", room_id, exc)
@@ -451,7 +453,8 @@ class IdleSummarizer:
         vec_map: dict[str, list[float] | None] = {}
         if self.embedder is not None and embed_inputs:
             unique_texts = list(dict.fromkeys(embed_inputs))
-            vectors = await self.embedder.embed_texts(unique_texts)
+            with usage_context(call_type="embedding_memory", room_id=room_id):
+                vectors = await self.embedder.embed_texts(unique_texts)
             vec_map = dict(zip(unique_texts, vectors, strict=True))
 
         written_count = 0

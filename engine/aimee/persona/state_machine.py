@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ValidationError, field_validator
 
 from aimee.llm.client import OpenAICompatibleLLMClient
+from aimee.llm.usage import usage_context
 from aimee.memory.db import Database
 from aimee.memory.embeddings import Embedder
 from aimee.memory.summarizer import (
@@ -337,12 +338,17 @@ class PersonaStateMachine:
             )
 
             try:
-                raw_json = await self.llm.complete_json(
-                    messages,
-                    model=self.state_model or None,
-                    temperature=0.25,
-                    max_tokens=800,
-                )
+                with usage_context(
+                    call_type="state_reflection",
+                    account_id=character.account_id,
+                    room_id=room_id,
+                ):
+                    raw_json = await self.llm.complete_json(
+                        messages,
+                        model=self.state_model or None,
+                        temperature=0.25,
+                        max_tokens=800,
+                    )
             except (RuntimeError, httpx.HTTPError, ValueError, KeyError) as exc:
                 logger.warning(
                     "state reflection LLM call failed for %s: %s",
@@ -438,11 +444,16 @@ class PersonaStateMachine:
                     due_at_ms=due_ms,
                     target_user_id=target_uid,
                 ):
-                    vec = (
-                        await self.embedder.embed_text(parsed.new_promise.content)
-                        if self.embedder is not None
-                        else None
-                    )
+                    with usage_context(
+                        call_type="embedding_memory",
+                        account_id=character.account_id,
+                        room_id=room_id,
+                    ):
+                        vec = (
+                            await self.embedder.embed_text(parsed.new_promise.content)
+                            if self.embedder is not None
+                            else None
+                        )
                     dedup_key = make_promise_dedup_key(
                         parsed.new_promise.content,
                         due_ms,

@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any
 
+from aimee.llm.usage import usage_context
 from aimee.memory.db import Database
 from aimee.memory.embeddings import Embedder
 
@@ -34,7 +35,8 @@ async def sync_lorebook_vectors(
         ids.append(int(row["id"]))
         texts.append(combined)
 
-    vectors = await embedder.embed_texts(texts)
+    with usage_context(call_type="embedding_lorebook"):
+        vectors = await embedder.embed_texts(texts)
     pairs: list[tuple[int, list[float]]] = []
     for lore_id, vec in zip(ids, vectors, strict=True):
         if vec is not None:
@@ -126,7 +128,8 @@ async def match_lorebook_entries(
     # Semantic channel via sqlite-vec `lorebook_vec`
     semantic_query = f"{text}\n{recent_context}".strip()[:600]
     if embedder is not None and db.vec_enabled and semantic_query:
-        q_vec = await embedder.embed_text(semantic_query)
+        with usage_context(call_type="embedding_lorebook"):
+            q_vec = await embedder.embed_text(semantic_query)
         if q_vec is not None:
             vec_rows = await db.search_lorebook_vec(
                 q_vec,

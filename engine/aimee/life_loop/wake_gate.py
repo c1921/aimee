@@ -58,6 +58,7 @@ class WakeGateLoop:
         proactive_min_idle_minutes: int = 60,
         schedule_protect_minutes: int = 30,
         default_timezone: str = "Asia/Shanghai",
+        usage_retention_days: int = 0,
         rng: random.Random | None = None,
     ) -> None:
         self.characters = characters
@@ -73,6 +74,8 @@ class WakeGateLoop:
         self.proactive_min_idle_minutes = max(1, int(proactive_min_idle_minutes))
         self.schedule_protect_ms = max(0, int(schedule_protect_minutes)) * 60 * 1000
         self.default_timezone = default_timezone
+        self.usage_retention_days = max(0, int(usage_retention_days))
+        self._last_usage_prune_date: str = ""
         self._rng = rng if rng is not None else random.Random()
         self._stop = asyncio.Event()
         self._last_presence_sent: dict[str, tuple[PresenceStatus, int]] = {}
@@ -312,6 +315,25 @@ class WakeGateLoop:
 
         now_dt = now if now is not None else datetime.now(UTC)
         now_ms = int(now_dt.timestamp() * 1000)
+
+        if self.usage_retention_days > 0 and self.db is not None:
+            today_str = get_local_date_str(self.default_timezone, now_dt)
+            if today_str != self._last_usage_prune_date:
+                self._last_usage_prune_date = today_str
+                cutoff_ms = now_ms - self.usage_retention_days * 86_400_000
+                if hasattr(self.db, "prune_llm_usage_before"):
+                    # Best-effort retention pruning: never let it break the wake-gate tick.
+                    try:
+                        deleted = await self.db.prune_llm_usage_before(cutoff_ms)
+                        if deleted > 0:
+                            logger.info(
+                                "pruned %d llm usage rows older than %d days (cutoff_ms=%d)",
+                                deleted,
+                                self.usage_retention_days,
+                                cutoff_ms,
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("failed to prune llm usage rows: %s", exc)
 
         await self.summarizer.scan_and_summarize_once(now_ms=now_ms)
         await self.sync_schedules_and_presence_once(now=now_dt)
