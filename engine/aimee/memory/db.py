@@ -10,6 +10,7 @@ from typing import Any
 
 import aiosqlite
 
+from aimee.llm.usage import UsageRecord
 from aimee.memory.embeddings import is_zero_vector, serialize_float32
 from aimee.persona.loader import LoadedCharacter, LorebookItem
 
@@ -28,6 +29,44 @@ def _clamp(value: int, low: int = 0, high: int = 100) -> int:
 
 def _next_timestamp_ms(prev_ts: int = 0) -> int:
     return max(int(time.time() * 1000), prev_ts + 1)
+
+
+_PROMPT_SECTION_KEYS = (
+    "persona_core",
+    "state_time",
+    "relationship",
+    "lorebook",
+    "memories",
+    "promises",
+    "cross_room",
+    "group_rules",
+    "examples_and_post",
+    "ooc",
+    "format_rules",
+    "proactive_directive",
+)
+
+
+def _parse_json_object(raw: Any) -> dict[str, Any]:
+    """Parses a JSON object string, returning an empty dict for malformed input."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _cache_hit_rate(
+    cached_tokens: int,
+    reported_calls: int,
+    reported_prompt_tokens: int,
+) -> float | None:
+    """Chat-only cache hit rate; `None` when the provider never reported cache fields."""
+    if reported_calls <= 0 or reported_prompt_tokens <= 0:
+        return None
+    return round(min(1.0, cached_tokens / reported_prompt_tokens), 4)
 
 
 SCHEMA_SQL = """
@@ -167,6 +206,55 @@ CREATE INDEX IF NOT EXISTS idx_proactive_logs_acc_date
     ON proactive_logs(account_id, local_date);
 CREATE INDEX IF NOT EXISTS idx_proactive_logs_acc_time
     ON proactive_logs(account_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS llm_usage_logs (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at              INTEGER NOT NULL,
+    local_date              TEXT NOT NULL,
+    call_type               TEXT NOT NULL,
+    endpoint_kind           TEXT NOT NULL DEFAULT 'chat',
+    account_id              TEXT NOT NULL DEFAULT '',
+    room_id                 TEXT NOT NULL DEFAULT '',
+    event_id                TEXT NOT NULL DEFAULT '',
+    request_id              TEXT NOT NULL DEFAULT '',
+    request_model           TEXT NOT NULL DEFAULT '',
+    response_model          TEXT NOT NULL DEFAULT '',
+    temperature             REAL,
+    max_tokens              INTEGER,
+    json_mode               INTEGER NOT NULL DEFAULT 0,
+    success                 INTEGER NOT NULL DEFAULT 1,
+    http_status             INTEGER,
+    finish_reason           TEXT NOT NULL DEFAULT '',
+    attempts                INTEGER NOT NULL DEFAULT 1,
+    elapsed_ms              INTEGER NOT NULL DEFAULT 0,
+    tokens_per_sec          REAL,
+    input_messages_count    INTEGER NOT NULL DEFAULT 0,
+    input_chars             INTEGER NOT NULL DEFAULT 0,
+    output_chars            INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens           INTEGER,
+    completion_tokens       INTEGER,
+    total_tokens            INTEGER,
+    cached_tokens           INTEGER,
+    cache_creation_tokens   INTEGER,
+    cache_miss_tokens       INTEGER,
+    cache_hit_rate          REAL,
+    reasoning_tokens        INTEGER,
+    visible_completion_tokens INTEGER,
+    prompt_breakdown_json   TEXT NOT NULL DEFAULT '{}',
+    raw_usage_json          TEXT NOT NULL DEFAULT '{}',
+    error_type              TEXT NOT NULL DEFAULT '',
+    error_message           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_created
+    ON llm_usage_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_date_type
+    ON llm_usage_logs(local_date, call_type);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_account_time
+    ON llm_usage_logs(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_room_time
+    ON llm_usage_logs(room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_model_time
+    ON llm_usage_logs(request_model, created_at DESC);
 """
 
 
@@ -1688,6 +1776,412 @@ class Database:
             assert cursor.lastrowid is not None
             await self.conn.commit()
             return int(cursor.lastrowid)
+
+    # ------------------------------------------------------------------
+    # llm_usage_logs (usage observability, aggregation & retention)
+    # ------------------------------------------------------------------
+
+    async def record_llm_usage(self, record: UsageRecord) -> int:
+        prompt_breakdown_json = json.dumps(record.prompt_breakdown or {}, ensure_ascii=False)
+        raw_usage_json = json.dumps(record.raw_usage or {}, ensure_ascii=False)
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                """
+                INSERT INTO llm_usage_logs (
+                    created_at, local_date, call_type, endpoint_kind, account_id,
+                    room_id, event_id, request_id, request_model, response_model,
+                    temperature, max_tokens, json_mode, success, http_status,
+                    finish_reason, attempts, elapsed_ms, tokens_per_sec,
+                    input_messages_count, input_chars, output_chars,
+                    prompt_tokens, completion_tokens, total_tokens,
+                    cached_tokens, cache_creation_tokens, cache_miss_tokens, cache_hit_rate,
+                    reasoning_tokens, visible_completion_tokens,
+                    prompt_breakdown_json, raw_usage_json, error_type, error_message
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?, ?
+                )
+                """,
+                (
+                    int(record.created_at),
+                    record.local_date,
+                    record.call_type,
+                    record.endpoint_kind,
+                    record.account_id,
+                    record.room_id,
+                    record.event_id,
+                    record.request_id,
+                    record.request_model,
+                    record.response_model,
+                    record.temperature,
+                    record.max_tokens,
+                    1 if record.json_mode else 0,
+                    1 if record.success else 0,
+                    record.http_status,
+                    record.finish_reason,
+                    int(record.attempts),
+                    int(record.elapsed_ms),
+                    record.tokens_per_sec,
+                    int(record.input_messages_count),
+                    int(record.input_chars),
+                    int(record.output_chars),
+                    record.prompt_tokens,
+                    record.completion_tokens,
+                    record.total_tokens,
+                    record.cached_tokens,
+                    record.cache_creation_tokens,
+                    record.cache_miss_tokens,
+                    record.cache_hit_rate,
+                    record.reasoning_tokens,
+                    record.visible_completion_tokens,
+                    prompt_breakdown_json,
+                    raw_usage_json,
+                    record.error_type,
+                    record.error_message,
+                ),
+            )
+            assert cursor.lastrowid is not None
+            await self.conn.commit()
+            return int(cursor.lastrowid)
+
+    async def get_usage_summary(
+        self,
+        *,
+        since_ms: int | None = None,
+        local_date: str | None = None,
+        account_id: str | None = None,
+        room_id: str | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("created_at >= ?")
+            params.append(int(since_ms))
+        if local_date:
+            clauses.append("local_date = ?")
+            params.append(local_date)
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if room_id:
+            clauses.append("room_id = ?")
+            params.append(room_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0) AS success_calls,
+                COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0) AS failed_calls,
+                COALESCE(SUM(CASE WHEN finish_reason = 'length' THEN 1 ELSE 0 END), 0)
+                    AS truncated_calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cache_miss_tokens IS NOT NULL
+                    THEN cache_miss_tokens ELSE 0 END), 0) AS cache_miss_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(visible_completion_tokens), 0) AS visible_completion_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' THEN 1 ELSE 0 END), 0)
+                    AS chat_calls,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN 1 ELSE 0 END), 0) AS cache_reported_calls,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN COALESCE(prompt_tokens, 0) ELSE 0 END), 0)
+                    AS cache_reported_prompt_tokens,
+                COALESCE(AVG(elapsed_ms), 0) AS avg_elapsed_ms,
+                AVG(tokens_per_sec) AS avg_tokens_per_sec
+            FROM llm_usage_logs
+            {where_sql}
+            """,
+            params,
+        )
+        row = await cursor.fetchone()
+        assert row is not None
+        cached_tokens = int(row["cached_tokens"] or 0)
+        cache_reported_calls = int(row["cache_reported_calls"] or 0)
+        cache_reported_prompt_tokens = int(row["cache_reported_prompt_tokens"] or 0)
+        avg_tokens_per_sec = row["avg_tokens_per_sec"]
+        totals: dict[str, Any] = {
+            "calls": int(row["calls"] or 0),
+            "success_calls": int(row["success_calls"] or 0),
+            "failed_calls": int(row["failed_calls"] or 0),
+            "truncated_calls": int(row["truncated_calls"] or 0),
+            "prompt_tokens": int(row["prompt_tokens"] or 0),
+            "completion_tokens": int(row["completion_tokens"] or 0),
+            "total_tokens": int(row["total_tokens"] or 0),
+            "cached_tokens": cached_tokens,
+            "cache_creation_tokens": int(row["cache_creation_tokens"] or 0),
+            "cache_miss_tokens": int(row["cache_miss_tokens"] or 0),
+            "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+            "visible_completion_tokens": int(row["visible_completion_tokens"] or 0),
+            "chat_calls": int(row["chat_calls"] or 0),
+            "cache_reported_calls": cache_reported_calls,
+            "cache_reported_prompt_tokens": cache_reported_prompt_tokens,
+            "cache_hit_rate": _cache_hit_rate(
+                cached_tokens, cache_reported_calls, cache_reported_prompt_tokens
+            ),
+            "avg_elapsed_ms": round(float(row["avg_elapsed_ms"] or 0.0), 1),
+            "avg_tokens_per_sec": (
+                round(float(avg_tokens_per_sec), 2) if avg_tokens_per_sec is not None else None
+            ),
+        }
+        grand_total = totals["total_tokens"]
+
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                call_type,
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0) AS failed_calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN 1 ELSE 0 END), 0) AS cache_reported_calls,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN COALESCE(prompt_tokens, 0) ELSE 0 END), 0)
+                    AS cache_reported_prompt_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+            FROM llm_usage_logs
+            {where_sql}
+            GROUP BY call_type
+            ORDER BY total_tokens DESC, calls DESC
+            """,
+            params,
+        )
+        by_call_type = [
+            self._usage_group_entry(item, "call_type", grand_total)
+            for item in await cursor.fetchall()
+        ]
+
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(response_model, ''), request_model) AS model,
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0) AS failed_calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN 1 ELSE 0 END), 0) AS cache_reported_calls,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN COALESCE(prompt_tokens, 0) ELSE 0 END), 0)
+                    AS cache_reported_prompt_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+            FROM llm_usage_logs
+            {where_sql}
+            GROUP BY COALESCE(NULLIF(response_model, ''), request_model)
+            ORDER BY total_tokens DESC, calls DESC
+            """,
+            params,
+        )
+        by_model = [
+            self._usage_group_entry(item, "model", grand_total)
+            for item in await cursor.fetchall()
+        ]
+
+        account_where = "WHERE " + " AND ".join([*clauses, "account_id != ''"])
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                account_id,
+                COUNT(*) AS calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(CASE WHEN endpoint_kind = 'chat' AND cached_tokens IS NOT NULL
+                    THEN cached_tokens ELSE 0 END), 0) AS cached_tokens
+            FROM llm_usage_logs
+            {account_where}
+            GROUP BY account_id
+            ORDER BY total_tokens DESC, calls DESC
+            LIMIT 10
+            """,
+            params,
+        )
+        by_account: list[dict[str, Any]] = []
+        for item in await cursor.fetchall():
+            account_total = int(item["total_tokens"] or 0)
+            by_account.append(
+                {
+                    "account_id": str(item["account_id"]),
+                    "calls": int(item["calls"] or 0),
+                    "prompt_tokens": int(item["prompt_tokens"] or 0),
+                    "completion_tokens": int(item["completion_tokens"] or 0),
+                    "total_tokens": account_total,
+                    "cached_tokens": int(item["cached_tokens"] or 0),
+                    "share": round(account_total / grand_total, 4) if grand_total > 0 else 0.0,
+                }
+            )
+
+        composition_where = "WHERE " + " AND ".join(
+            [*clauses, "(call_type LIKE 'chat_%' OR call_type LIKE 'proactive_%')"]
+        )
+        cursor = await self.conn.execute(
+            f"""
+            SELECT prompt_breakdown_json
+            FROM llm_usage_logs
+            {composition_where}
+            ORDER BY created_at DESC, id DESC
+            LIMIT 500
+            """,
+            params,
+        )
+        samples = [
+            data
+            for data in (
+                _parse_json_object(item["prompt_breakdown_json"])
+                for item in await cursor.fetchall()
+            )
+            if isinstance(data.get("sections"), dict)
+        ]
+
+        return {
+            "totals": totals,
+            "by_call_type": by_call_type,
+            "by_model": by_model,
+            "by_account": by_account,
+            "prompt_composition": self._aggregate_prompt_composition(samples),
+        }
+
+    async def list_recent_llm_usage(
+        self,
+        *,
+        limit: int = 5,
+        account_id: str | None = None,
+        room_id: str | None = None,
+        call_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if room_id:
+            clauses.append("room_id = ?")
+            params.append(room_id)
+        if call_type:
+            clauses.append("call_type = ?")
+            params.append(call_type)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT *
+            FROM llm_usage_logs
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        items: list[dict[str, Any]] = []
+        for row in await cursor.fetchall():
+            item = dict(row)
+            item["json_mode"] = bool(item.get("json_mode"))
+            item["success"] = bool(item.get("success"))
+            item["prompt_breakdown"] = _parse_json_object(item.get("prompt_breakdown_json"))
+            item["raw_usage"] = _parse_json_object(item.get("raw_usage_json"))
+            items.append(item)
+        return items
+
+    async def prune_llm_usage_before(self, before_ms: int) -> int:
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                "DELETE FROM llm_usage_logs WHERE created_at < ?",
+                (int(before_ms),),
+            )
+            await self.conn.commit()
+            return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def _usage_group_entry(
+        row: aiosqlite.Row, key_name: str, grand_total: int
+    ) -> dict[str, Any]:
+        cached_tokens = int(row["cached_tokens"] or 0)
+        reported_calls = int(row["cache_reported_calls"] or 0)
+        reported_prompt_tokens = int(row["cache_reported_prompt_tokens"] or 0)
+        total_tokens = int(row["total_tokens"] or 0)
+        return {
+            key_name: str(row[key_name]),
+            "calls": int(row["calls"] or 0),
+            "failed_calls": int(row["failed_calls"] or 0),
+            "prompt_tokens": int(row["prompt_tokens"] or 0),
+            "completion_tokens": int(row["completion_tokens"] or 0),
+            "total_tokens": total_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_reported_calls": reported_calls,
+            "cache_hit_rate": _cache_hit_rate(
+                cached_tokens, reported_calls, reported_prompt_tokens
+            ),
+            "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+            "share": round(total_tokens / grand_total, 4) if grand_total > 0 else 0.0,
+        }
+
+    @staticmethod
+    def _aggregate_prompt_composition(samples: list[dict[str, Any]]) -> dict[str, Any]:
+        def _avg(values: list[float]) -> float:
+            return sum(values) / len(values) if values else 0.0
+
+        avg_total = round(_avg([float(s.get("total_chars") or 0.0) for s in samples]), 1)
+        avg_system = round(_avg([float(s.get("system_chars") or 0.0) for s in samples]), 1)
+        avg_history = round(_avg([float(s.get("history_chars") or 0.0) for s in samples]), 1)
+
+        sections: dict[str, dict[str, float]] = {}
+        for key in _PROMPT_SECTION_KEYS:
+            avg_chars = round(
+                _avg([float((s.get("sections") or {}).get(key) or 0.0) for s in samples]), 1
+            )
+            sections[key] = {
+                "avg_chars": avg_chars,
+                "share": round(avg_chars / avg_total, 4) if avg_total > 0 else 0.0,
+            }
+        sections["history"] = {
+            "avg_chars": avg_history,
+            "share": round(avg_history / avg_total, 4) if avg_total > 0 else 0.0,
+        }
+
+        count_keys = ("lorebook", "memories", "promises", "cross_room")
+        count_values: dict[str, list[float]] = {key: [] for key in count_keys}
+        l1_turns_values: list[float] = []
+        for sample in samples:
+            counts = sample.get("counts")
+            counts = counts if isinstance(counts, dict) else {}
+            for key in count_keys:
+                count_values[key].append(float(counts.get(key) or 0))
+            l1_turns_values.append(
+                float(counts.get("history_turns", sample.get("history_turns", 0)) or 0)
+            )
+        avg_counts = {key: round(_avg(count_values[key]), 2) for key in count_keys}
+        avg_counts["l1_turns"] = round(_avg(l1_turns_values), 2)
+
+        return {
+            "sample_count": len(samples),
+            "avg_total_chars": avg_total,
+            "avg_system_chars": avg_system,
+            "avg_history_chars": avg_history,
+            "sections": sections,
+            "avg_counts": avg_counts,
+        }
 
 
 def _extract_search_terms(query: str) -> tuple[list[str], list[str]]:
